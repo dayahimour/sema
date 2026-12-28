@@ -1,0 +1,12 @@
+[package]
+name = "sema-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Auto-configuration adapters for Antigravity, Claude Code, Cursor, Codex, OpenCode, and hooks"
+
+[dependencies]
+
+[lints]
+workspace = true

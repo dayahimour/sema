@@ -90,4 +90,4 @@ Read these documents in order before writing code:
 
 ## License
 
-TBD (Dual-licensed `MIT OR Apache-2.0` recommended for the Rust ecosystem).
+Dual-licensed under `MIT OR Apache-2.0`.

@@ -7,32 +7,32 @@ Build iteratively. Each phase produces a working, testable, genuinely useful bin
 ## Phase 0 — Workspace Scaffold & Foundation
 **Goal:** Compilable Pure Rust workspace with logging, config loading, and CI checks.
 
-- [ ] Initialize Cargo workspace (`Cargo.toml`) and crates (`sema-core`, `sema-store`, `sema-guard`, `sema-watcher`, `sema-daemon`, `sema-mcp`, `sema-adapters`, `sema-cli`).
-- [ ] Define core domain structs (`Workspace`, `Agent`, `FileLease`, `ActivityEvent`, `HeavyJob`, `Handoff`, `ResourceSnapshot`) in `sema-core`.
-- [ ] Implement `.sema/config.toml` parser with sensible defaults.
-- [ ] Set up `tracing` logging (file + stderr; strictly zero pollution on stdout).
-- [ ] Verify `cargo build`, `cargo test`, `cargo clippy`, `cargo fmt`.
+- [x] Initialize Cargo workspace (`Cargo.toml`) and crates (`sema-core`, `sema-store`, `sema-guard`, `sema-watcher`, `sema-daemon`, `sema-mcp`, `sema-adapters`, `sema-cli`).
+- [x] Define core domain structs (`Workspace`, `Agent`, `FileLease`, `ActivityEvent`, `HeavyJob`, `Handoff`, `ResourceSnapshot`) in `sema-core`.
+- [x] Implement `.sema/config.toml` parser with sensible defaults.
+- [x] Set up `tracing` logging (file + stderr; strictly zero pollution on stdout).
+- [x] Verify `cargo build`, `cargo test`, `cargo clippy`, `cargo fmt`.
 
 ---
 
 ## Phase 1 — Core Daemon, SQLite Store & File Lease Engine (MVP Core)
 **Goal:** Multiple agents can connect via MCP, see each other, claim/release files safely, and auto-recover from crashes.
 
-- [ ] Implement `sema-store`: SQLite schema initialization, WAL mode, migrations, transactional CRUD.
-- [ ] Implement path normalization & overlap conflict engine in `sema-core` (exact files, parent/child dirs, globs, worktree scoping).
-- [ ] Implement `sema-daemon`:
+- [x] Implement `sema-store`: SQLite schema initialization, WAL mode, migrations, transactional CRUD.
+- [x] Implement path normalization & overlap conflict engine in `sema-core` (exact files, parent/child dirs, globs, worktree scoping).
+- [x] Implement `sema-daemon`:
   - Unix Domain Socket IPC server (`0600` permissions) with JSON-RPC request/response framing.
   - Auto-spawn daemon when CLI/MCP client finds no running daemon (PID file + lockfile race-free startup).
   - Background lease reaper (every 5s): expires TTL leases + checks PID liveness.
-- [ ] Implement `sema-mcp` (stdio transport):
+- [x] Implement `sema-mcp` (stdio transport):
   - `register_agent`
   - `workspace_status`
   - `claim_files`
   - `release_files`
   - `log_note`
   - MCP Resources (`sema://workspace/status`, `sema://workspace/activity`).
-- [ ] Implement `sema status` and `sema lease list / unlock` CLI commands.
-- [ ] **Verification:** Integration tests simulating 2 concurrent MCP clients claiming overlapping vs non-overlapping paths, plus simulated crash & TTL expiration.
+- [x] Implement `sema status` and `sema lease list / unlock` CLI commands.
+- [x] **Verification:** Integration tests simulating 2 concurrent MCP clients claiming overlapping vs non-overlapping paths, plus simulated crash & TTL expiration.
 
 ---
 

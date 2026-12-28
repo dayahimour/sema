@@ -1,0 +1,1625 @@
+//! SQLite (WAL) persistence layer with atomic transactional coordination state.
+
+pub mod schema;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sema_core::conflict::{
+    LeaseSpec, leases_conflict, normalize_pattern, normalize_workspace_relative,
+};
+use sema_core::ipc::{
+    ActiveServiceView, AgentStatusView, ClaimFilesParams, ClaimFilesResult, LeaseListResult,
+    LeaseView, ListLeasesParams, LogNoteParams, LogNoteResult, OpenHandoffSummary,
+    RegisterAgentParams, RegisterAgentResult, ReleaseFilesParams, ReleaseFilesResult,
+    RunningJobView, UnlockLeaseParams, UnlockLeaseResult, WorkspaceStatusParams,
+    WorkspaceStatusResult,
+};
+use sema_core::paths::canonicalize_workspace_root;
+use sema_core::{
+    ActivityEvent, AgentStatus, EventType, LeaseConflict, LeaseMode, ResourceSnapshot, Result,
+    SemaConfig, SemaError, Workspace,
+};
+use uuid::Uuid;
+
+/// Summary of items cleaned up by a background reaper pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReapReport {
+    pub expired_leases: usize,
+    pub disconnected_agents: usize,
+    pub released_dead_agent_leases: usize,
+}
+
+/// Persistent SQLite-backed store for Sema workspaces, agents, leases, activity, jobs, and handoffs.
+pub struct SemaStore {
+    conn: Connection,
+    db_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for SemaStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SemaStore")
+            .field("db_path", &self.db_path)
+            .finish()
+    }
+}
+
+/// Returns the current UTC Unix timestamp in seconds.
+#[must_use]
+pub fn now_unix_secs() -> i64 {
+    Utc::now().timestamp()
+}
+
+fn map_sql_err(err: rusqlite::Error) -> SemaError {
+    SemaError::Storage(err.to_string())
+}
+
+impl SemaStore {
+    /// Opens or creates a SQLite database at `db_path`, configures WAL mode, and runs migrations.
+    pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path).map_err(map_sql_err)?;
+        let mut store = Self {
+            conn,
+            db_path: Some(db_path.to_path_buf()),
+        };
+        store.configure_and_migrate()?;
+        Ok(store)
+    }
+
+    /// Opens an in-memory SQLite database (useful for deterministic unit tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(map_sql_err)?;
+        let mut store = Self {
+            conn,
+            db_path: None,
+        };
+        store.configure_and_migrate()?;
+        Ok(store)
+    }
+
+    fn configure_and_migrate(&mut self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA synchronous = NORMAL;",
+            )
+            .map_err(map_sql_err)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute_batch(schema::MIGRATION_V1)
+            .map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![schema::SCHEMA_VERSION, now_unix_secs()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    /// Registers a new agent session or refreshes an existing one.
+    pub fn register_agent(&mut self, params: &RegisterAgentParams) -> Result<RegisterAgentResult> {
+        self.register_agent_at(params, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::register_agent`].
+    pub fn register_agent_at(
+        &mut self,
+        req: &RegisterAgentParams,
+        now: i64,
+    ) -> Result<RegisterAgentResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+        let workspace_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| root_str.clone());
+
+        let client_name = normalize_client_name(&req.client_name);
+        let worktree = req
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let workspace = ensure_workspace_tx(&tx, &root_str, &workspace_name, now)?;
+
+        let (agent_id, display_name) = if let Some(existing_id) = req.agent_id.as_deref() {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT id, display_name FROM agents WHERE id = ?1 AND workspace_id = ?2",
+                    params![existing_id, &workspace.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+
+            if let Some((id, disp)) = existing {
+                tx.execute(
+                    "UPDATE agents
+                     SET current_task = COALESCE(?1, current_task),
+                         worktree_path = COALESCE(?2, worktree_path),
+                         pid = COALESCE(?3, pid),
+                         status = 'active',
+                         last_heartbeat = ?4
+                     WHERE id = ?5",
+                    params![req.task, worktree, req.pid.map(i64::from), now, &id],
+                )
+                .map_err(map_sql_err)?;
+                (id, disp)
+            } else {
+                insert_new_agent_tx(
+                    &tx,
+                    &workspace.id,
+                    &client_name,
+                    req,
+                    worktree.as_deref(),
+                    now,
+                )?
+            }
+        } else {
+            insert_new_agent_tx(
+                &tx,
+                &workspace.id,
+                &client_name,
+                req,
+                worktree.as_deref(),
+                now,
+            )?
+        };
+
+        let active_peers: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agents
+                 WHERE workspace_id = ?1 AND status != 'disconnected' AND id != ?2",
+                params![&workspace.id, &agent_id],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+
+        let open_handoffs: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM handoffs WHERE workspace_id = ?1 AND status = 'open'",
+                params![&workspace.id],
+                |row| row.get(0),
+            )
+            .map_err(map_sql_err)?;
+
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(RegisterAgentResult {
+            agent_id,
+            display_name,
+            workspace_id: workspace.id,
+            active_peers: usize::try_from(active_peers).unwrap_or(0),
+            open_handoffs: usize::try_from(open_handoffs).unwrap_or(0),
+        })
+    }
+
+    /// Refreshes an agent's heartbeat and extends its currently active leases.
+    pub fn heartbeat(&mut self, agent_id: &str, default_ttl_secs: u64) -> Result<()> {
+        self.heartbeat_at(agent_id, default_ttl_secs, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::heartbeat`].
+    pub fn heartbeat_at(&mut self, agent_id: &str, default_ttl_secs: u64, now: i64) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let updated = tx
+            .execute(
+                "UPDATE agents SET last_heartbeat = ?1, status = 'active'
+                 WHERE id = ?2 AND status != 'disconnected'",
+                params![now, agent_id],
+            )
+            .map_err(map_sql_err)?;
+
+        if updated == 0 {
+            return Err(SemaError::NotFound {
+                entity: "agent",
+                id: agent_id.to_string(),
+            });
+        }
+
+        let new_expiry = now.saturating_add(i64::try_from(default_ttl_secs).unwrap_or(300));
+        tx.execute(
+            "UPDATE file_leases SET expires_at = MAX(expires_at, ?1)
+             WHERE agent_id = ?2 AND expires_at > ?3",
+            params![new_expiry, agent_id, now],
+        )
+        .map_err(map_sql_err)?;
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+
+    /// Marks an agent as disconnected and immediately releases all of its active leases.
+    pub fn disconnect_agent(&mut self, agent_id: &str) -> Result<usize> {
+        self.disconnect_agent_at(agent_id, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::disconnect_agent`].
+    pub fn disconnect_agent_at(&mut self, agent_id: &str, now: i64) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let meta: Option<(String, String)> = tx
+            .query_row(
+                "SELECT workspace_id, display_name FROM agents WHERE id = ?1",
+                params![agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some((workspace_id, display_name)) = meta else {
+            return Ok(0);
+        };
+
+        let released_paths = collect_agent_lease_paths_tx(&tx, agent_id)?;
+        let released = tx
+            .execute(
+                "DELETE FROM file_leases WHERE agent_id = ?1",
+                params![agent_id],
+            )
+            .map_err(map_sql_err)?;
+
+        tx.execute(
+            "UPDATE agents SET status = 'disconnected', last_heartbeat = ?1 WHERE id = ?2",
+            params![now, agent_id],
+        )
+        .map_err(map_sql_err)?;
+
+        if !released_paths.is_empty() {
+            let paths_json = serde_json::to_string(&released_paths)?;
+            tx.execute(
+                "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    workspace_id,
+                    agent_id,
+                    display_name,
+                    EventType::Release.as_str(),
+                    paths_json,
+                    "Session disconnected; released active file leases automatically",
+                    now
+                ],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(released)
+    }
+
+    /// Atomically claims one or more workspace-relative paths or globs.
+    ///
+    /// Either ALL requested paths are granted, or NONE are granted and every conflict is reported.
+    pub fn claim_files(&mut self, req: &ClaimFilesParams) -> Result<ClaimFilesResult> {
+        self.claim_files_at(req, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::claim_files`].
+    pub fn claim_files_at(&mut self, req: &ClaimFilesParams, now: i64) -> Result<ClaimFilesResult> {
+        if req.paths.is_empty() {
+            return Err(SemaError::InvalidPath {
+                path: String::new(),
+                reason: "at least one path is required to claim files".to_string(),
+            });
+        }
+
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let config = SemaConfig::load_for_workspace(&root_path)?;
+        let ttl_secs = config.effective_ttl_secs(req.ttl_secs);
+        let expires_at = now.saturating_add(i64::try_from(ttl_secs).unwrap_or(300));
+
+        // Normalize and deduplicate requested paths while preserving order.
+        let mut normalized_paths = Vec::with_capacity(req.paths.len());
+        let mut seen = HashSet::new();
+        for raw in &req.paths {
+            let norm = normalize_workspace_relative(raw, &root_path)?;
+            if seen.insert(norm.clone()) {
+                normalized_paths.push(norm);
+            }
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let (workspace_id, display_name, requester_worktree): (String, String, Option<String>) = tx
+            .query_row(
+                "SELECT workspace_id, display_name, worktree_path FROM agents WHERE id = ?1",
+                params![&req.agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| SemaError::NotFound {
+                entity: "agent",
+                id: req.agent_id.clone(),
+            })?;
+
+        // Reap expired leases in this workspace before checking conflicts.
+        tx.execute(
+            "DELETE FROM file_leases WHERE workspace_id = ?1 AND expires_at <= ?2",
+            params![&workspace_id, now],
+        )
+        .map_err(map_sql_err)?;
+
+        // Refresh requester heartbeat.
+        tx.execute(
+            "UPDATE agents SET last_heartbeat = ?1, status = 'active' WHERE id = ?2",
+            params![now, &req.agent_id],
+        )
+        .map_err(map_sql_err)?;
+
+        // Load all currently active leases in the workspace.
+        let existing_leases = load_active_leases_tx(&tx, &workspace_id, now)?;
+
+        // Check every requested path against every active lease.
+        let mut conflicts = Vec::new();
+        for requested_path in &normalized_paths {
+            let requested_spec = LeaseSpec {
+                agent_id: &req.agent_id,
+                worktree_path: requester_worktree.as_deref(),
+                mode: req.mode,
+                pattern: requested_path,
+            };
+            for lease in &existing_leases {
+                let held_spec = LeaseSpec {
+                    agent_id: &lease.agent_id,
+                    worktree_path: lease.worktree_path.as_deref(),
+                    mode: lease.mode,
+                    pattern: &lease.path_pattern,
+                };
+                if leases_conflict(&requested_spec, &held_spec)? {
+                    conflicts.push(LeaseConflict {
+                        requested_path: requested_path.clone(),
+                        held_by: lease.owner_display_name.clone(),
+                        held_pattern: lease.path_pattern.clone(),
+                        mode: lease.mode,
+                        intent: lease.intent.clone(),
+                        expires_in_secs: (lease.expires_at - now).max(0),
+                    });
+                }
+            }
+        }
+
+        if !conflicts.is_empty() {
+            // Rollback implicitly on tx drop — zero leases inserted!
+            return Ok(ClaimFilesResult::Conflict {
+                granted: false,
+                conflicts,
+                advice: "Do not edit conflicting files. Work on non-conflicting files, wait, or ask the user.".to_string(),
+            });
+        }
+
+        // No conflicts: insert or renew every requested lease atomically.
+        let mut lease_ids = Vec::with_capacity(normalized_paths.len());
+        for pattern in &normalized_paths {
+            let existing_own_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM file_leases
+                     WHERE workspace_id = ?1 AND agent_id = ?2 AND path_pattern = ?3",
+                    params![&workspace_id, &req.agent_id, pattern],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+
+            let lease_id = if let Some(id) = existing_own_id {
+                tx.execute(
+                    "UPDATE file_leases
+                     SET mode = ?1, intent = ?2, acquired_at = ?3, expires_at = ?4
+                     WHERE id = ?5",
+                    params![req.mode.as_str(), &req.intent, now, expires_at, &id],
+                )
+                .map_err(map_sql_err)?;
+                id
+            } else {
+                let id = format!("ls_{}", Uuid::now_v7());
+                tx.execute(
+                    "INSERT INTO file_leases
+                     (id, workspace_id, agent_id, path_pattern, mode, intent, acquired_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        &id,
+                        &workspace_id,
+                        &req.agent_id,
+                        pattern,
+                        req.mode.as_str(),
+                        &req.intent,
+                        now,
+                        expires_at
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                id
+            };
+            lease_ids.push(lease_id);
+        }
+
+        let paths_json = serde_json::to_string(&normalized_paths)?;
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &workspace_id,
+                &req.agent_id,
+                &display_name,
+                EventType::Claim.as_str(),
+                paths_json,
+                &req.intent,
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(ClaimFilesResult::Granted {
+            granted: true,
+            lease_ids,
+            expires_in_secs: ttl_secs,
+        })
+    }
+
+    /// Releases specified (or all) leases held by an agent and records an activity summary.
+    pub fn release_files(&mut self, req: &ReleaseFilesParams) -> Result<ReleaseFilesResult> {
+        self.release_files_at(req, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::release_files`].
+    pub fn release_files_at(
+        &mut self,
+        req: &ReleaseFilesParams,
+        now: i64,
+    ) -> Result<ReleaseFilesResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let (workspace_id, display_name): (String, String) = tx
+            .query_row(
+                "SELECT workspace_id, display_name FROM agents WHERE id = ?1",
+                params![&req.agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| SemaError::NotFound {
+                entity: "agent",
+                id: req.agent_id.clone(),
+            })?;
+
+        tx.execute(
+            "UPDATE agents SET last_heartbeat = ?1, status = 'active' WHERE id = ?2",
+            params![now, &req.agent_id],
+        )
+        .map_err(map_sql_err)?;
+
+        let mut released_paths = Vec::new();
+        let released_count = if req.release_all {
+            released_paths = collect_agent_lease_paths_tx(&tx, &req.agent_id)?;
+            tx.execute(
+                "DELETE FROM file_leases WHERE workspace_id = ?1 AND agent_id = ?2",
+                params![&workspace_id, &req.agent_id],
+            )
+            .map_err(map_sql_err)?
+        } else {
+            let mut count = 0usize;
+            for raw in &req.paths {
+                let norm = normalize_workspace_relative(raw, &root_path)?;
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM file_leases
+                         WHERE workspace_id = ?1 AND agent_id = ?2 AND path_pattern = ?3",
+                        params![&workspace_id, &req.agent_id, &norm],
+                    )
+                    .map_err(map_sql_err)?;
+                if deleted > 0 {
+                    released_paths.push(norm);
+                    count += deleted;
+                }
+            }
+            count
+        };
+
+        let summary_trimmed = req
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let logged = if released_count > 0 || summary_trimmed.is_some() {
+            let (event_type, summary_text) = match summary_trimmed {
+                Some(text) => (EventType::EditSummary, text.to_string()),
+                None => (
+                    EventType::Release,
+                    format!("Released {released_count} file lease(s)"),
+                ),
+            };
+            let paths_json = serde_json::to_string(&released_paths)?;
+            tx.execute(
+                "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    &workspace_id,
+                    &req.agent_id,
+                    &display_name,
+                    event_type.as_str(),
+                    paths_json,
+                    summary_text,
+                    now
+                ],
+            )
+            .map_err(map_sql_err)?;
+            true
+        } else {
+            false
+        };
+
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(ReleaseFilesResult {
+            released_count,
+            logged,
+        })
+    }
+
+    /// Posts a coordination note to the workspace's shared activity feed.
+    pub fn log_note(&mut self, req: &LogNoteParams) -> Result<LogNoteResult> {
+        self.log_note_at(req, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::log_note`].
+    pub fn log_note_at(&mut self, req: &LogNoteParams, now: i64) -> Result<LogNoteResult> {
+        let summary = req.summary.trim();
+        if summary.is_empty() {
+            return Err(SemaError::Protocol("summary cannot be empty".to_string()));
+        }
+
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let mut normalized_paths = Vec::with_capacity(req.paths.len());
+        for raw in &req.paths {
+            normalized_paths.push(normalize_workspace_relative(raw, &root_path)?);
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let (workspace_id, display_name): (String, String) = tx
+            .query_row(
+                "SELECT workspace_id, display_name FROM agents WHERE id = ?1",
+                params![&req.agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| SemaError::NotFound {
+                entity: "agent",
+                id: req.agent_id.clone(),
+            })?;
+
+        tx.execute(
+            "UPDATE agents SET last_heartbeat = ?1, status = 'active' WHERE id = ?2",
+            params![now, &req.agent_id],
+        )
+        .map_err(map_sql_err)?;
+
+        let paths_json = serde_json::to_string(&normalized_paths)?;
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &workspace_id,
+                &req.agent_id,
+                &display_name,
+                EventType::Note.as_str(),
+                paths_json,
+                summary,
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        let event_id = tx.last_insert_rowid();
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(LogNoteResult {
+            event_id,
+            logged: true,
+        })
+    }
+
+    /// Returns a complete situational snapshot of a workspace (agents, leases, jobs, handoffs, activity).
+    pub fn workspace_status(
+        &mut self,
+        req: &WorkspaceStatusParams,
+    ) -> Result<WorkspaceStatusResult> {
+        self.workspace_status_at(req, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::workspace_status`].
+    pub fn workspace_status_at(
+        &mut self,
+        req: &WorkspaceStatusParams,
+        now: i64,
+    ) -> Result<WorkspaceStatusResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+        let workspace_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| root_str.clone());
+        let config = SemaConfig::load_for_workspace(&root_path)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let workspace = ensure_workspace_tx(&tx, &root_str, &workspace_name, now)?;
+
+        // Refresh caller heartbeat if supplied.
+        if let Some(caller_id) = req.agent_id.as_deref() {
+            let _ = tx.execute(
+                "UPDATE agents SET last_heartbeat = ?1, status = 'active'
+                 WHERE id = ?2 AND status != 'disconnected'",
+                params![now, caller_id],
+            );
+        }
+
+        // Reap expired leases before building the status snapshot.
+        tx.execute(
+            "DELETE FROM file_leases WHERE workspace_id = ?1 AND expires_at <= ?2",
+            params![&workspace.id, now],
+        )
+        .map_err(map_sql_err)?;
+
+        let leases_raw = load_active_leases_tx(&tx, &workspace.id, now)?;
+        let mut leases_by_agent: HashMap<String, Vec<String>> = HashMap::new();
+        let mut active_leases = Vec::with_capacity(leases_raw.len());
+        for lease in leases_raw {
+            leases_by_agent
+                .entry(lease.agent_id.clone())
+                .or_default()
+                .push(lease.path_pattern.clone());
+            active_leases.push(LeaseView {
+                id: lease.id,
+                path_pattern: lease.path_pattern,
+                owner: lease.owner_display_name,
+                agent_id: lease.agent_id,
+                mode: lease.mode,
+                intent: lease.intent,
+                expires_in_secs: (lease.expires_at - now).max(0),
+            });
+        }
+
+        // Load active/idle/blocked agents.
+        let mut agents = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, display_name, client_name, current_task, worktree_path, status, last_heartbeat
+                     FROM agents
+                     WHERE workspace_id = ?1 AND status != 'disconnected'
+                     ORDER BY registered_at ASC",
+                )
+                .map_err(map_sql_err)?;
+
+            let rows = stmt
+                .query_map(params![&workspace.id], |row| {
+                    let id: String = row.get(0)?;
+                    let display_name: String = row.get(1)?;
+                    let client_name: String = row.get(2)?;
+                    let task: Option<String> = row.get(3)?;
+                    let worktree_path: Option<String> = row.get(4)?;
+                    let status_str: String = row.get(5)?;
+                    let last_heartbeat: i64 = row.get(6)?;
+                    Ok((
+                        id,
+                        display_name,
+                        client_name,
+                        task,
+                        worktree_path,
+                        status_str,
+                        last_heartbeat,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+
+            for row in rows {
+                let (id, display_name, client_name, task, worktree_path, status_str, last_hb) =
+                    row.map_err(map_sql_err)?;
+                let leased_paths = leases_by_agent.remove(&id).unwrap_or_default();
+                agents.push(AgentStatusView {
+                    id,
+                    display_name,
+                    client_name,
+                    task,
+                    worktree_path,
+                    status: AgentStatus::from_db(&status_str).unwrap_or(AgentStatus::Active),
+                    leased_paths,
+                    last_seen_secs_ago: (now - last_hb).max(0),
+                });
+            }
+        }
+
+        // Load running heavy jobs & active dev services.
+        let mut running_jobs = Vec::new();
+        let mut active_services = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT j.id, COALESCE(a.display_name, 'system'), j.command, j.category, j.ports_json, COALESCE(j.started_at, j.queued_at)
+                     FROM heavy_jobs j
+                     LEFT JOIN agents a ON a.id = j.agent_id
+                     WHERE j.workspace_id = ?1 AND j.status = 'running'
+                     ORDER BY j.started_at ASC",
+                )
+                .map_err(map_sql_err)?;
+
+            let rows = stmt
+                .query_map(params![&workspace.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+
+            for row in rows {
+                let (id, owner, command, category, ports_json, started_at) =
+                    row.map_err(map_sql_err)?;
+                if category == "dev_server" {
+                    let ports: Vec<u16> = ports_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    active_services.push(ActiveServiceView {
+                        id,
+                        command,
+                        owner,
+                        ports,
+                    });
+                } else {
+                    running_jobs.push(RunningJobView {
+                        id,
+                        owner,
+                        command,
+                        category,
+                        running_secs: (now - started_at).max(0),
+                    });
+                }
+            }
+        }
+
+        // Load open handoffs.
+        let mut open_handoffs = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, from_client, title, created_at
+                     FROM handoffs
+                     WHERE workspace_id = ?1 AND status = 'open'
+                     ORDER BY created_at DESC",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&workspace.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for row in rows {
+                let (id, from_client, title, created_at) = row.map_err(map_sql_err)?;
+                open_handoffs.push(OpenHandoffSummary {
+                    id,
+                    from_client,
+                    title,
+                    created_secs_ago: (now - created_at).max(0),
+                });
+            }
+        }
+
+        // Load recent activity.
+        let limit = i64::try_from(req.include_recent_activity.min(200)).unwrap_or(15);
+        let mut recent_activity = Vec::new();
+        if limit > 0 {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at
+                     FROM activity_log
+                     WHERE workspace_id = ?1
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?2",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![&workspace.id, limit], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+
+            for row in rows {
+                let (
+                    id,
+                    ws_id,
+                    agent_id,
+                    client_name,
+                    event_type_str,
+                    paths_json,
+                    summary,
+                    created_at,
+                ) = row.map_err(map_sql_err)?;
+                let paths: Vec<String> = paths_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                recent_activity.push(ActivityEvent {
+                    id,
+                    workspace_id: ws_id,
+                    agent_id,
+                    client_name,
+                    event_type: EventType::from_db(&event_type_str).unwrap_or(EventType::Note),
+                    paths,
+                    summary,
+                    created_at,
+                });
+            }
+        }
+
+        let heavy_slots_used = u32::try_from(running_jobs.len()).unwrap_or(u32::MAX);
+        let resources = ResourceSnapshot {
+            cpu_percent: 0.0,
+            ram_used_mb: 0,
+            ram_free_mb: 0,
+            heavy_slots_used,
+            heavy_slots_max: config.resources.max_heavy_slots,
+            can_run_heavy_job: heavy_slots_used < config.resources.max_heavy_slots,
+        };
+
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(WorkspaceStatusResult {
+            workspace_id: workspace.id,
+            workspace_root: workspace.root_path,
+            agents,
+            active_leases,
+            resources,
+            running_jobs,
+            active_services,
+            open_handoffs,
+            recent_activity,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Lists active leases for one workspace or across all workspaces.
+    pub fn list_leases(&mut self, req: &ListLeasesParams) -> Result<LeaseListResult> {
+        self.list_leases_at(req, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::list_leases`].
+    pub fn list_leases_at(&mut self, req: &ListLeasesParams, now: i64) -> Result<LeaseListResult> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        tx.execute(
+            "DELETE FROM file_leases WHERE expires_at <= ?1",
+            params![now],
+        )
+        .map_err(map_sql_err)?;
+
+        let leases = if let Some(ws_path) = req.workspace_path.as_deref() {
+            let root = canonicalize_workspace_root(Path::new(ws_path))?;
+            let root_str = root.to_string_lossy().to_string();
+            let ws_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM workspaces WHERE root_path = ?1",
+                    params![root_str],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+
+            match ws_id {
+                Some(id) => load_active_leases_tx(&tx, &id, now)?
+                    .into_iter()
+                    .map(|l| LeaseView {
+                        id: l.id,
+                        path_pattern: l.path_pattern,
+                        owner: l.owner_display_name,
+                        agent_id: l.agent_id,
+                        mode: l.mode,
+                        intent: l.intent,
+                        expires_in_secs: (l.expires_at - now).max(0),
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT l.id, l.path_pattern, a.display_name, l.agent_id, l.mode, l.intent, l.expires_at
+                     FROM file_leases l
+                     JOIN agents a ON a.id = l.agent_id
+                     WHERE l.expires_at > ?1
+                     ORDER BY l.acquired_at ASC",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![now], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, path_pattern, owner, agent_id, mode_str, intent, expires_at) =
+                    row.map_err(map_sql_err)?;
+                out.push(LeaseView {
+                    id,
+                    path_pattern,
+                    owner,
+                    agent_id,
+                    mode: LeaseMode::from_db(&mode_str).unwrap_or(LeaseMode::Exclusive),
+                    intent,
+                    expires_in_secs: (expires_at - now).max(0),
+                });
+            }
+            out
+        };
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(LeaseListResult { leases })
+    }
+
+    /// Manually force-unlocks leases (human override via `sema lease unlock`).
+    pub fn unlock_lease(&mut self, req: &UnlockLeaseParams) -> Result<UnlockLeaseResult> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let unlocked_count = if let Some(lease_id) = req.lease_id.as_deref() {
+            tx.execute("DELETE FROM file_leases WHERE id = ?1", params![lease_id])
+                .map_err(map_sql_err)?
+        } else if let Some(pattern) = req.path_pattern.as_deref() {
+            let norm = normalize_pattern(pattern)?;
+            if let Some(ws_path) = req.workspace_path.as_deref() {
+                let root = canonicalize_workspace_root(Path::new(ws_path))?;
+                let root_str = root.to_string_lossy().to_string();
+                tx.execute(
+                    "DELETE FROM file_leases
+                     WHERE path_pattern = ?1
+                       AND workspace_id IN (SELECT id FROM workspaces WHERE root_path = ?2)",
+                    params![norm, root_str],
+                )
+                .map_err(map_sql_err)?
+            } else {
+                tx.execute(
+                    "DELETE FROM file_leases WHERE path_pattern = ?1",
+                    params![norm],
+                )
+                .map_err(map_sql_err)?
+            }
+        } else if req.force_all {
+            if let Some(ws_path) = req.workspace_path.as_deref() {
+                let root = canonicalize_workspace_root(Path::new(ws_path))?;
+                let root_str = root.to_string_lossy().to_string();
+                tx.execute(
+                    "DELETE FROM file_leases
+                     WHERE workspace_id IN (SELECT id FROM workspaces WHERE root_path = ?1)",
+                    params![root_str],
+                )
+                .map_err(map_sql_err)?
+            } else {
+                tx.execute("DELETE FROM file_leases", [])
+                    .map_err(map_sql_err)?
+            }
+        } else {
+            return Err(SemaError::Protocol(
+                "specify a lease_id, path_pattern, or force_all=true to unlock leases".to_string(),
+            ));
+        };
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(UnlockLeaseResult { unlocked_count })
+    }
+
+    /// Reaps expired leases and disconnects agents whose OS process died or heartbeat went stale.
+    pub fn reap_expired<F>(
+        &mut self,
+        now: i64,
+        agent_stale_secs: u64,
+        mut is_pid_alive: F,
+    ) -> Result<ReapReport>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let expired_leases = tx
+            .execute(
+                "DELETE FROM file_leases WHERE expires_at <= ?1",
+                params![now],
+            )
+            .map_err(map_sql_err)?;
+
+        let mut candidates = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, workspace_id, display_name, pid, last_heartbeat
+                     FROM agents
+                     WHERE status != 'disconnected'",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for row in rows {
+                candidates.push(row.map_err(map_sql_err)?);
+            }
+        }
+
+        let stale_limit = i64::try_from(agent_stale_secs).unwrap_or(600);
+        let mut disconnected_agents = 0usize;
+        let mut released_dead_agent_leases = 0usize;
+
+        for (agent_id, workspace_id, display_name, pid_opt, last_hb) in candidates {
+            let pid_dead = pid_opt
+                .and_then(|p| u32::try_from(p).ok())
+                .is_some_and(|pid| !is_pid_alive(pid));
+            let heartbeat_stale = now.saturating_sub(last_hb) > stale_limit;
+
+            if pid_dead || heartbeat_stale {
+                let paths = collect_agent_lease_paths_tx(&tx, &agent_id)?;
+                let released = tx
+                    .execute(
+                        "DELETE FROM file_leases WHERE agent_id = ?1",
+                        params![&agent_id],
+                    )
+                    .map_err(map_sql_err)?;
+                tx.execute(
+                    "UPDATE agents SET status = 'disconnected' WHERE id = ?1",
+                    params![&agent_id],
+                )
+                .map_err(map_sql_err)?;
+
+                disconnected_agents += 1;
+                released_dead_agent_leases += released;
+
+                if !paths.is_empty() {
+                    let reason = if pid_dead {
+                        "Agent process exited unexpectedly; leases reaped automatically"
+                    } else {
+                        "Agent heartbeat timed out; leases reaped automatically"
+                    };
+                    let paths_json = serde_json::to_string(&paths)?;
+                    tx.execute(
+                        "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            &workspace_id,
+                            &agent_id,
+                            &display_name,
+                            EventType::Release.as_str(),
+                            paths_json,
+                            reason,
+                            now
+                        ],
+                    )
+                    .map_err(map_sql_err)?;
+                }
+            }
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(ReapReport {
+            expired_leases,
+            disconnected_agents,
+            released_dead_agent_leases,
+        })
+    }
+}
+
+struct ActiveLeaseRow {
+    id: String,
+    agent_id: String,
+    owner_display_name: String,
+    worktree_path: Option<String>,
+    path_pattern: String,
+    mode: LeaseMode,
+    intent: String,
+    expires_at: i64,
+}
+
+fn load_active_leases_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &str,
+    now: i64,
+) -> Result<Vec<ActiveLeaseRow>> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT l.id, l.agent_id, a.display_name, a.worktree_path, l.path_pattern, l.mode, l.intent, l.expires_at
+             FROM file_leases l
+             JOIN agents a ON a.id = l.agent_id
+             WHERE l.workspace_id = ?1 AND l.expires_at > ?2
+             ORDER BY l.acquired_at ASC",
+        )
+        .map_err(map_sql_err)?;
+
+    let rows = stmt
+        .query_map(params![workspace_id, now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(map_sql_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            id,
+            agent_id,
+            owner_display_name,
+            worktree_path,
+            path_pattern,
+            mode_str,
+            intent,
+            expires_at,
+        ) = row.map_err(map_sql_err)?;
+        out.push(ActiveLeaseRow {
+            id,
+            agent_id,
+            owner_display_name,
+            worktree_path,
+            path_pattern,
+            mode: LeaseMode::from_db(&mode_str).unwrap_or(LeaseMode::Exclusive),
+            intent,
+            expires_at,
+        });
+    }
+    Ok(out)
+}
+
+fn collect_agent_lease_paths_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_id: &str,
+) -> Result<Vec<String>> {
+    let mut stmt = tx
+        .prepare("SELECT path_pattern FROM file_leases WHERE agent_id = ?1")
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![agent_id], |row| row.get::<_, String>(0))
+        .map_err(map_sql_err)?;
+    let mut paths = Vec::new();
+    for row in rows {
+        paths.push(row.map_err(map_sql_err)?);
+    }
+    Ok(paths)
+}
+
+fn ensure_workspace_tx(
+    tx: &rusqlite::Transaction<'_>,
+    root_path: &str,
+    name: &str,
+    now: i64,
+) -> Result<Workspace> {
+    let existing: Option<Workspace> = tx
+        .query_row(
+            "SELECT id, root_path, name, created_at FROM workspaces WHERE root_path = ?1",
+            params![root_path],
+            |row| {
+                Ok(Workspace {
+                    id: row.get(0)?,
+                    root_path: row.get(1)?,
+                    name: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+
+    if let Some(ws) = existing {
+        return Ok(ws);
+    }
+
+    let id = format!("ws_{}", Uuid::now_v7());
+    tx.execute(
+        "INSERT INTO workspaces (id, root_path, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![&id, root_path, name, now],
+    )
+    .map_err(map_sql_err)?;
+
+    Ok(Workspace {
+        id,
+        root_path: root_path.to_string(),
+        name: name.to_string(),
+        created_at: now,
+    })
+}
+
+fn insert_new_agent_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &str,
+    client_name: &str,
+    req: &RegisterAgentParams,
+    worktree_path: Option<&str>,
+    now: i64,
+) -> Result<(String, String)> {
+    let existing_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM agents WHERE workspace_id = ?1 AND client_name = ?2",
+            params![workspace_id, client_name],
+            |row| row.get(0),
+        )
+        .map_err(map_sql_err)?;
+
+    let display_name = format!("{client_name}#{}", existing_count + 1);
+    let agent_id = Uuid::now_v7().to_string();
+
+    tx.execute(
+        "INSERT INTO agents
+         (id, workspace_id, client_name, display_name, pid, current_task, worktree_path, status, last_heartbeat, registered_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8)",
+        params![
+            &agent_id,
+            workspace_id,
+            client_name,
+            &display_name,
+            req.pid.map(i64::from),
+            req.task,
+            worktree_path,
+            now
+        ],
+    )
+    .map_err(map_sql_err)?;
+
+    Ok((agent_id, display_name))
+}
+
+fn normalize_client_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "custom".to_string()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_workspace() -> Result<(tempfile::TempDir, String)> {
+        let dir = tempfile::tempdir()?;
+        let path = std::fs::canonicalize(dir.path())?
+            .to_string_lossy()
+            .to_string();
+        Ok((dir, path))
+    }
+
+    #[test]
+    fn atomic_claim_rejects_all_paths_on_partial_conflict() -> Result<()> {
+        let (_dir, ws) = test_workspace()?;
+        let mut store = SemaStore::open_in_memory()?;
+
+        let a1 = store.register_agent_at(
+            &RegisterAgentParams {
+                workspace_path: ws.clone(),
+                client_name: "antigravity".to_string(),
+                task: Some("Refactor auth".to_string()),
+                worktree_path: None,
+                pid: Some(1001),
+                agent_id: None,
+            },
+            1000,
+        )?;
+        let a2 = store.register_agent_at(
+            &RegisterAgentParams {
+                workspace_path: ws.clone(),
+                client_name: "claude-code".to_string(),
+                task: Some("Update routes".to_string()),
+                worktree_path: None,
+                pid: Some(1002),
+                agent_id: None,
+            },
+            1000,
+        )?;
+
+        assert_eq!(a1.display_name, "antigravity#1");
+        assert_eq!(a2.display_name, "claude-code#1");
+        assert_eq!(a2.active_peers, 1);
+
+        // Agent 1 claims `src/auth/**`
+        let res1 = store.claim_files_at(
+            &ClaimFilesParams {
+                agent_id: a1.agent_id.clone(),
+                workspace_path: ws.clone(),
+                paths: vec!["src/auth/**".to_string()],
+                mode: LeaseMode::Exclusive,
+                intent: "Updating JWT".to_string(),
+                ttl_secs: Some(300),
+            },
+            1000,
+        )?;
+        assert!(matches!(
+            res1,
+            ClaimFilesResult::Granted { granted: true, .. }
+        ));
+
+        // Agent 2 tries to claim a non-conflicting file + a conflicting file atomically.
+        let res2 = store.claim_files_at(
+            &ClaimFilesParams {
+                agent_id: a2.agent_id.clone(),
+                workspace_path: ws.clone(),
+                paths: vec!["src/billing.rs".to_string(), "src/auth/jwt.rs".to_string()],
+                mode: LeaseMode::Exclusive,
+                intent: "Wiring billing & auth".to_string(),
+                ttl_secs: Some(300),
+            },
+            1005,
+        )?;
+
+        match res2 {
+            ClaimFilesResult::Conflict {
+                granted, conflicts, ..
+            } => {
+                assert!(!granted);
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].requested_path, "src/auth/jwt.rs");
+                assert_eq!(conflicts[0].held_by, "antigravity#1");
+                assert_eq!(conflicts[0].held_pattern, "src/auth/**");
+                assert_eq!(conflicts[0].expires_in_secs, 295);
+            }
+            ClaimFilesResult::Granted { .. } => {
+                return Err(SemaError::Protocol(
+                    "expected conflict, got granted".to_string(),
+                ));
+            }
+        }
+
+        // Verify atomicity: `src/billing.rs` MUST NOT have been leased by Agent 2!
+        let leases = store.list_leases_at(
+            &ListLeasesParams {
+                workspace_path: Some(ws),
+            },
+            1005,
+        )?;
+        assert_eq!(leases.leases.len(), 1);
+        assert_eq!(leases.leases[0].path_pattern, "src/auth/**");
+        Ok(())
+    }
+
+    #[test]
+    fn ttl_expiration_and_dead_pid_reaping_unblock_peers() -> Result<()> {
+        let (_dir, ws) = test_workspace()?;
+        let mut store = SemaStore::open_in_memory()?;
+
+        let a1 = store.register_agent_at(
+            &RegisterAgentParams {
+                workspace_path: ws.clone(),
+                client_name: "cursor".to_string(),
+                task: Some("Edit main".to_string()),
+                worktree_path: None,
+                pid: Some(4242),
+                agent_id: None,
+            },
+            2000,
+        )?;
+        let a2 = store.register_agent_at(
+            &RegisterAgentParams {
+                workspace_path: ws.clone(),
+                client_name: "codex".to_string(),
+                task: Some("Wait for main".to_string()),
+                worktree_path: None,
+                pid: Some(4243),
+                agent_id: None,
+            },
+            2000,
+        )?;
+
+        store.claim_files_at(
+            &ClaimFilesParams {
+                agent_id: a1.agent_id.clone(),
+                workspace_path: ws.clone(),
+                paths: vec!["src/main.rs".to_string()],
+                mode: LeaseMode::Exclusive,
+                intent: "Refactor CLI".to_string(),
+                ttl_secs: Some(60),
+            },
+            2000,
+        )?;
+
+        // Before expiry (t=2050), reaping with live PIDs keeps lease alive.
+        let report_live = store.reap_expired(2050, 600, |_| true)?;
+        assert_eq!(report_live.expired_leases, 0);
+        assert_eq!(report_live.disconnected_agents, 0);
+
+        // Simulate PID 4242 crashing at t=2055 (before TTL expires at 2060).
+        let report_crash = store.reap_expired(2055, 600, |pid| pid != 4242)?;
+        assert_eq!(report_crash.disconnected_agents, 1);
+        assert_eq!(report_crash.released_dead_agent_leases, 1);
+
+        // Agent 2 can now claim `src/main.rs` immediately!
+        let res = store.claim_files_at(
+            &ClaimFilesParams {
+                agent_id: a2.agent_id,
+                workspace_path: ws.clone(),
+                paths: vec!["src/main.rs".to_string()],
+                mode: LeaseMode::Exclusive,
+                intent: "Take over CLI".to_string(),
+                ttl_secs: Some(30),
+            },
+            2056,
+        )?;
+        assert!(matches!(
+            res,
+            ClaimFilesResult::Granted { granted: true, .. }
+        ));
+
+        // Advance past Agent 2's TTL (2056 + 30 = 2086 -> t=2090) and verify TTL reaper clears it.
+        let report_ttl = store.reap_expired(2090, 600, |_| true)?;
+        assert_eq!(report_ttl.expired_leases, 1);
+        let status = store.workspace_status_at(
+            &WorkspaceStatusParams {
+                workspace_path: ws,
+                include_recent_activity: 10,
+                agent_id: None,
+            },
+            2090,
+        )?;
+        assert!(status.active_leases.is_empty());
+        assert_eq!(status.agents.len(), 1); // Only codex#1 remains active
+        Ok(())
+    }
+
+    #[test]
+    fn release_files_and_log_note_populate_activity_feed() -> Result<()> {
+        let (_dir, ws) = test_workspace()?;
+        let mut store = SemaStore::open_in_memory()?;
+
+        let a1 = store.register_agent_at(
+            &RegisterAgentParams {
+                workspace_path: ws.clone(),
+                client_name: "antigravity".to_string(),
+                task: None,
+                worktree_path: None,
+                pid: None,
+                agent_id: None,
+            },
+            3000,
+        )?;
+
+        store.claim_files_at(
+            &ClaimFilesParams {
+                agent_id: a1.agent_id.clone(),
+                workspace_path: ws.clone(),
+                paths: vec!["src/lib.rs".to_string(), "src/error.rs".to_string()],
+                mode: LeaseMode::Exclusive,
+                intent: "Adding SemaError".to_string(),
+                ttl_secs: Some(120),
+            },
+            3000,
+        )?;
+
+        let rel = store.release_files_at(
+            &ReleaseFilesParams {
+                agent_id: a1.agent_id.clone(),
+                workspace_path: ws.clone(),
+                paths: vec!["src/lib.rs".to_string()],
+                release_all: false,
+                summary: Some("Exported SemaError from lib.rs".to_string()),
+            },
+            3010,
+        )?;
+        assert_eq!(rel.released_count, 1);
+        assert!(rel.logged);
+
+        let note = store.log_note_at(
+            &LogNoteParams {
+                agent_id: a1.agent_id,
+                workspace_path: ws.clone(),
+                summary: "SQLite WAL enabled".to_string(),
+                paths: vec!["crates/sema-store/src/lib.rs".to_string()],
+            },
+            3020,
+        )?;
+        assert!(note.logged);
+
+        let status = store.workspace_status_at(
+            &WorkspaceStatusParams {
+                workspace_path: ws,
+                include_recent_activity: 10,
+                agent_id: None,
+            },
+            3025,
+        )?;
+        assert_eq!(status.active_leases.len(), 1);
+        assert_eq!(status.active_leases[0].path_pattern, "src/error.rs");
+        assert_eq!(status.recent_activity.len(), 3);
+        assert_eq!(status.recent_activity[0].event_type, EventType::Note);
+        assert_eq!(status.recent_activity[1].event_type, EventType::EditSummary);
+        assert_eq!(status.recent_activity[2].event_type, EventType::Claim);
+        Ok(())
+    }
+}

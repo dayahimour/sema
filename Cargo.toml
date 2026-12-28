@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sema-core",
+    "crates/sema-store",
+    "crates/sema-guard",
+    "crates/sema-watcher",
+    "crates/sema-daemon",
+    "crates/sema-mcp",
+    "crates/sema-adapters",
+    "crates/sema-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dayahimour/sema"
+keywords = ["ai", "agents", "mcp", "coordinator", "semaphore"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+globset = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.11", features = ["serde", "v7"] }
+
+sema-core = { path = "crates/sema-core" }
+sema-store = { path = "crates/sema-store" }
+sema-daemon = { path = "crates/sema-daemon" }
+sema-mcp = { path = "crates/sema-mcp" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

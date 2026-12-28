@@ -1,0 +1,782 @@
+//! Stateless MCP stdio bridge translating JSON-RPC 2.0 tool/resource calls into `sema-daemon` IPC.
+
+use sema_core::ipc::{
+    ClaimFilesParams, IpcPayload, IpcRequest, LogNoteParams, RegisterAgentParams,
+    ReleaseFilesParams, WorkspaceStatusParams,
+};
+use sema_core::{LeaseMode, Result, SemaError};
+use sema_daemon::DaemonClient;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tracing::{debug, warn};
+
+use crate::protocol::{
+    DEFAULT_PROTOCOL_VERSION, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
+    ERR_METHOD_NOT_FOUND, ERR_PARSE, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
+    resources_list_value, tool_result_error, tool_result_ok, tools_list_value,
+};
+
+#[derive(Debug, Default)]
+struct SessionState {
+    agent_id: Option<String>,
+    workspace_path: Option<String>,
+    client_name: Option<String>,
+    worktree_path: Option<String>,
+}
+
+/// MCP stdio server bridging a single AI agent window/session to the shared `sema-daemon`.
+#[derive(Debug)]
+pub struct McpServer {
+    daemon: DaemonClient,
+    default_workspace: String,
+    default_client_name: String,
+    session: SessionState,
+}
+
+impl McpServer {
+    /// Creates a new MCP bridge connected to `daemon`.
+    #[must_use]
+    pub fn new(
+        daemon: DaemonClient,
+        default_workspace: String,
+        default_client_name: String,
+    ) -> Self {
+        Self {
+            daemon,
+            default_workspace,
+            default_client_name,
+            session: SessionState::default(),
+        }
+    }
+
+    /// Serves MCP JSON-RPC 2.0 over process `stdin`/`stdout`.
+    ///
+    /// **CRITICAL:** `stdout` is strictly reserved for newline-delimited JSON-RPC frames.
+    pub async fn run_stdio(&mut self) -> Result<()> {
+        let stdin = BufReader::new(tokio::io::stdin());
+        let stdout = tokio::io::stdout();
+        self.run_io(stdin, stdout).await
+    }
+
+    /// Serves MCP JSON-RPC 2.0 over arbitrary async reader/writer streams (enables deterministic tests).
+    pub async fn run_io<R, W>(&mut self, mut reader: R, mut writer: W) -> Result<()>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            let bytes = reader.read_line(&mut line).await?;
+            if bytes == 0 {
+                break;
+            }
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+                Ok(req) => self.handle_request(req).await,
+                Err(err) => Some(JsonRpcResponse::err(
+                    Value::Null,
+                    ERR_PARSE,
+                    format!("invalid JSON-RPC payload: {err}"),
+                )),
+            };
+
+            if let Some(resp) = response {
+                let mut encoded = serde_json::to_vec(&resp)?;
+                encoded.push(b'\n');
+                writer.write_all(&encoded).await?;
+                writer.flush().await?;
+            }
+        }
+
+        // Clean disconnect: immediately free active leases held by this MCP session on EOF.
+        if let Some(agent_id) = self.session.agent_id.take() {
+            debug!(agent_id = %agent_id, "MCP stdio closed; disconnecting agent session");
+            let _ = self
+                .daemon
+                .send(&IpcRequest::DisconnectAgent { agent_id })
+                .await;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_request(&mut self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+        if req.jsonrpc != JSONRPC_VERSION {
+            let id = req.id.unwrap_or(Value::Null);
+            return Some(JsonRpcResponse::err(
+                id,
+                ERR_INVALID_REQUEST,
+                "jsonrpc field must be \"2.0\"",
+            ));
+        }
+
+        // JSON-RPC notifications have no `id` and MUST NOT produce a response.
+        let Some(id) = req.id else {
+            debug!(method = %req.method, "received MCP notification");
+            return None;
+        };
+
+        let resp = match req.method.as_str() {
+            "initialize" => self.handle_initialize(id, req.params),
+            "ping" => JsonRpcResponse::ok(id, json!({})),
+            "tools/list" => JsonRpcResponse::ok(id, tools_list_value()),
+            "tools/call" => self.handle_tools_call(id, req.params).await,
+            "resources/list" => JsonRpcResponse::ok(id, resources_list_value()),
+            "resources/read" => self.handle_resources_read(id, req.params).await,
+            other => JsonRpcResponse::err(
+                id,
+                ERR_METHOD_NOT_FOUND,
+                format!("unsupported MCP method: {other}"),
+            ),
+        };
+
+        Some(resp)
+    }
+
+    fn handle_initialize(&mut self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+        let mut negotiated_version = DEFAULT_PROTOCOL_VERSION.to_string();
+
+        if let Some(p) = params {
+            if let Some(client_ver) = p.get("protocolVersion").and_then(Value::as_str)
+                && matches!(client_ver, "2024-11-05" | "2025-03-26" | "2025-06-18")
+            {
+                negotiated_version = client_ver.to_string();
+            }
+            if let Some(client_name) = p
+                .get("clientInfo")
+                .and_then(|info| info.get("name"))
+                .and_then(Value::as_str)
+                && !client_name.trim().is_empty()
+                && self.default_client_name == "custom"
+            {
+                self.default_client_name = client_name.trim().to_string();
+            }
+        }
+
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "protocolVersion": negotiated_version,
+                "capabilities": {
+                    "tools": {},
+                    "resources": {}
+                },
+                "serverInfo": {
+                    "name": "sema",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        )
+    }
+
+    async fn handle_tools_call(&mut self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        struct ToolCallParams {
+            name: String,
+            #[serde(default)]
+            arguments: Value,
+        }
+
+        let Some(raw) = params else {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "missing params for tools/call");
+        };
+
+        let call: ToolCallParams = match serde_json::from_value(raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    format!("invalid tools/call params: {err}"),
+                );
+            }
+        };
+
+        let args = if call.arguments.is_null() {
+            json!({})
+        } else {
+            call.arguments
+        };
+
+        let result = match call.name.as_str() {
+            "register_agent" => self.tool_register_agent(args).await,
+            "workspace_status" => self.tool_workspace_status(args).await,
+            "claim_files" => self.tool_claim_files(args).await,
+            "release_files" => self.tool_release_files(args).await,
+            "log_note" => self.tool_log_note(args).await,
+            unknown => {
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_METHOD_NOT_FOUND,
+                    format!("unknown Sema MCP tool: {unknown}"),
+                );
+            }
+        };
+
+        match result {
+            Ok(val) => JsonRpcResponse::ok(id, tool_result_ok(&val)),
+            Err(err) => {
+                warn!(tool = %call.name, error = %err, "MCP tool call failed");
+                JsonRpcResponse::ok(id, tool_result_error(&err.to_string()))
+            }
+        }
+    }
+
+    async fn handle_resources_read(&mut self, id: Value, params: Option<Value>) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        struct ResourceReadParams {
+            uri: String,
+        }
+
+        let Some(raw) = params else {
+            return JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                "missing params for resources/read",
+            );
+        };
+        let req: ResourceReadParams = match serde_json::from_value(raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    format!("invalid resources/read params: {err}"),
+                );
+            }
+        };
+
+        let ws = self.active_workspace_path(None);
+        match req.uri.as_str() {
+            "sema://workspace/status" => {
+                match self
+                    .daemon
+                    .send_or_autostart(&IpcRequest::WorkspaceStatus(WorkspaceStatusParams {
+                        workspace_path: ws,
+                        include_recent_activity: 15,
+                        agent_id: self.session.agent_id.clone(),
+                    }))
+                    .await
+                {
+                    Ok(IpcPayload::WorkspaceStatus(status)) => {
+                        let text = serde_json::to_string_pretty(&status).unwrap_or_default();
+                        JsonRpcResponse::ok(
+                            id,
+                            json!({
+                                "contents": [{
+                                    "uri": "sema://workspace/status",
+                                    "mimeType": "application/json",
+                                    "text": text
+                                }]
+                            }),
+                        )
+                    }
+                    Ok(other) => JsonRpcResponse::err(
+                        id,
+                        ERR_INTERNAL,
+                        format!("unexpected daemon response: {other:?}"),
+                    ),
+                    Err(err) => JsonRpcResponse::err(id, ERR_INTERNAL, err.to_string()),
+                }
+            }
+            "sema://workspace/activity" => {
+                match self
+                    .daemon
+                    .send_or_autostart(&IpcRequest::WorkspaceStatus(WorkspaceStatusParams {
+                        workspace_path: ws,
+                        include_recent_activity: 50,
+                        agent_id: self.session.agent_id.clone(),
+                    }))
+                    .await
+                {
+                    Ok(IpcPayload::WorkspaceStatus(status)) => {
+                        let text = serde_json::to_string_pretty(&status.recent_activity)
+                            .unwrap_or_default();
+                        JsonRpcResponse::ok(
+                            id,
+                            json!({
+                                "contents": [{
+                                    "uri": "sema://workspace/activity",
+                                    "mimeType": "application/json",
+                                    "text": text
+                                }]
+                            }),
+                        )
+                    }
+                    Ok(other) => JsonRpcResponse::err(
+                        id,
+                        ERR_INTERNAL,
+                        format!("unexpected daemon response: {other:?}"),
+                    ),
+                    Err(err) => JsonRpcResponse::err(id, ERR_INTERNAL, err.to_string()),
+                }
+            }
+            other => JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                format!("unknown resource URI: {other}"),
+            ),
+        }
+    }
+
+    async fn tool_register_agent(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            workspace_path: Option<String>,
+            client_name: Option<String>,
+            task: Option<String>,
+            worktree_path: Option<String>,
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let client = parsed
+            .client_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.default_client_name.clone());
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::RegisterAgent(RegisterAgentParams {
+                workspace_path: ws.clone(),
+                client_name: client.clone(),
+                task: parsed.task,
+                worktree_path: parsed.worktree_path.clone(),
+                pid: Some(std::process::id()),
+                agent_id: self.session.agent_id.clone(),
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::RegisterAgent(res) => {
+                self.session.agent_id = Some(res.agent_id.clone());
+                self.session.workspace_path = Some(ws);
+                self.session.client_name = Some(client);
+                self.session.worktree_path = parsed.worktree_path;
+                Ok(serde_json::to_value(res)?)
+            }
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_workspace_status(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            workspace_path: Option<String>,
+            #[serde(default = "default_recent")]
+            include_recent_activity: usize,
+        }
+        const fn default_recent() -> usize {
+            15
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::WorkspaceStatus(WorkspaceStatusParams {
+                workspace_path: ws,
+                include_recent_activity: parsed.include_recent_activity,
+                agent_id: self.session.agent_id.clone(),
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::WorkspaceStatus(status) => Ok(serde_json::to_value(status)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_claim_files(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            paths: Vec<String>,
+            #[serde(default)]
+            mode: LeaseMode,
+            intent: String,
+            ttl_secs: Option<u64>,
+            workspace_path: Option<String>,
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let agent_id = self.ensure_registered(&ws).await?;
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::ClaimFiles(ClaimFilesParams {
+                agent_id,
+                workspace_path: ws,
+                paths: parsed.paths,
+                mode: parsed.mode,
+                intent: parsed.intent,
+                ttl_secs: parsed.ttl_secs,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::ClaimFiles(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_release_files(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            #[serde(default)]
+            paths: Vec<String>,
+            #[serde(default)]
+            release_all: bool,
+            summary: Option<String>,
+            workspace_path: Option<String>,
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let agent_id = self.ensure_registered(&ws).await?;
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::ReleaseFiles(ReleaseFilesParams {
+                agent_id,
+                workspace_path: ws,
+                paths: parsed.paths,
+                release_all: parsed.release_all,
+                summary: parsed.summary,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::ReleaseFiles(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_log_note(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            summary: String,
+            #[serde(default)]
+            paths: Vec<String>,
+            workspace_path: Option<String>,
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let agent_id = self.ensure_registered(&ws).await?;
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::LogNote(LogNoteParams {
+                agent_id,
+                workspace_path: ws,
+                summary: parsed.summary,
+                paths: parsed.paths,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::LogNote(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    fn active_workspace_path(&self, override_path: Option<String>) -> String {
+        override_path
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.session.workspace_path.clone())
+            .unwrap_or_else(|| self.default_workspace.clone())
+    }
+
+    async fn ensure_registered(&mut self, workspace_path: &str) -> Result<String> {
+        if let Some(id) = self.session.agent_id.clone() {
+            return Ok(id);
+        }
+
+        let client_name = self
+            .session
+            .client_name
+            .clone()
+            .unwrap_or_else(|| self.default_client_name.clone());
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::RegisterAgent(RegisterAgentParams {
+                workspace_path: workspace_path.to_string(),
+                client_name: client_name.clone(),
+                task: None,
+                worktree_path: self.session.worktree_path.clone(),
+                pid: Some(std::process::id()),
+                agent_id: None,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::RegisterAgent(res) => {
+                self.session.agent_id = Some(res.agent_id.clone());
+                self.session.workspace_path = Some(workspace_path.to_string());
+                self.session.client_name = Some(client_name);
+                Ok(res.agent_id)
+            }
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload during lazy registration: {other:?}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sema_core::{RuntimePaths, SemaConfig};
+    use sema_daemon::DaemonServer;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+    use super::*;
+
+    async fn rpc_call(
+        writer: &mut tokio::io::DuplexStream,
+        reader: &mut BufReader<tokio::io::DuplexStream>,
+        msg: Value,
+    ) -> Result<Value> {
+        let mut encoded = serde_json::to_vec(&msg)?;
+        encoded.push(b'\n');
+        writer.write_all(&encoded).await?;
+        writer.flush().await?;
+
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        let parsed: Value = serde_json::from_str(line.trim())?;
+        Ok(parsed)
+    }
+
+    fn extract_tool_json(resp: &Value) -> Result<Value> {
+        let text = resp
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(|c| c.get(0))
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| SemaError::Protocol(format!("missing tool text content in {resp}")))?;
+        Ok(serde_json::from_str(text)?)
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_mcp_clients_coordinate_and_recover_on_disconnect() -> Result<()> {
+        let runtime_dir = tempfile::tempdir()?;
+        let ws_dir = tempfile::tempdir()?;
+        let ws_path = std::fs::canonicalize(ws_dir.path())?
+            .to_string_lossy()
+            .to_string();
+
+        let paths = RuntimePaths::from_dir(runtime_dir.path());
+        let daemon_handle = DaemonServer::new(paths.clone(), SemaConfig::default())
+            .spawn_background()
+            .await?;
+
+        // Spawn MCP session 1 (antigravity) over in-memory duplex stdio.
+        let (mut c1_in, s1_in) = duplex(8192);
+        let (s1_out, c1_out) = duplex(8192);
+        let mut c1_reader = BufReader::new(c1_out);
+        let mut srv1 = McpServer::new(
+            DaemonClient::new(paths.clone()),
+            ws_path.clone(),
+            "custom".to_string(),
+        );
+        let srv1_task =
+            tokio::spawn(async move { srv1.run_io(BufReader::new(s1_in), s1_out).await });
+
+        // Spawn MCP session 2 (claude-code) over in-memory duplex stdio.
+        let (mut c2_in, s2_in) = duplex(8192);
+        let (s2_out, c2_out) = duplex(8192);
+        let mut c2_reader = BufReader::new(c2_out);
+        let mut srv2 = McpServer::new(
+            DaemonClient::new(paths.clone()),
+            ws_path.clone(),
+            "custom".to_string(),
+        );
+        let srv2_task =
+            tokio::spawn(async move { srv2.run_io(BufReader::new(s2_in), s2_out).await });
+
+        // 1. Initialize both MCP sessions.
+        let init1 = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "clientInfo": { "name": "antigravity", "version": "1.0" }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(init1["result"]["serverInfo"]["name"], "sema");
+
+        // Send initialized notification (expects NO response).
+        c1_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await?;
+        c1_in.flush().await?;
+
+        let init2 = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "clientInfo": { "name": "claude-code", "version": "1.0" }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(init2["result"]["serverInfo"]["name"], "sema");
+
+        // 2. Verify tools/list exposes all 5 Phase 1 tools.
+        let tools_resp = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await?;
+        let tools = tools_resp["result"]["tools"]
+            .as_array()
+            .ok_or_else(|| SemaError::Protocol("tools/list missing array".to_string()))?;
+        assert_eq!(tools.len(), 5);
+
+        // 3. Client 1 lazily registers & claims `src/auth/**`.
+        let claim1_resp = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "claim_files",
+                    "arguments": {
+                        "paths": ["src/auth/**"],
+                        "intent": "Implementing JWT refresh"
+                    }
+                }
+            }),
+        )
+        .await?;
+        let claim1 = extract_tool_json(&claim1_resp)?;
+        assert_eq!(claim1["granted"], true);
+
+        // 4. Client 2 tries overlapping `src/auth/jwt.rs` -> gets structured conflict!
+        let claim2_resp = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "claim_files",
+                    "arguments": {
+                        "paths": ["src/auth/jwt.rs"],
+                        "intent": "Touching JWT too"
+                    }
+                }
+            }),
+        )
+        .await?;
+        let claim2 = extract_tool_json(&claim2_resp)?;
+        assert_eq!(claim2["granted"], false);
+        assert_eq!(claim2["conflicts"][0]["held_by"], "antigravity#1");
+
+        // 5. Read MCP resource `sema://workspace/status` and `sema://workspace/activity`.
+        let res_status = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": { "uri": "sema://workspace/status" }
+            }),
+        )
+        .await?;
+        assert_eq!(
+            res_status["result"]["contents"][0]["uri"],
+            "sema://workspace/status"
+        );
+
+        let res_activity = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": { "uri": "sema://workspace/activity" }
+            }),
+        )
+        .await?;
+        assert_eq!(
+            res_activity["result"]["contents"][0]["uri"],
+            "sema://workspace/activity"
+        );
+
+        // 6. Simulate Client 1 closing / crashing (EOF on stdin) -> leases freed automatically!
+        drop(c1_in);
+        drop(c1_reader);
+        srv1_task
+            .await
+            .map_err(|e| SemaError::Ipc(e.to_string()))??;
+
+        // 7. Client 2 retries claiming `src/auth/jwt.rs` -> now granted!
+        let claim2_retry_resp = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "claim_files",
+                    "arguments": {
+                        "paths": ["src/auth/jwt.rs"],
+                        "intent": "Taking over JWT after peer disconnect"
+                    }
+                }
+            }),
+        )
+        .await?;
+        let claim2_retry = extract_tool_json(&claim2_retry_resp)?;
+        assert_eq!(claim2_retry["granted"], true);
+
+        drop(c2_in);
+        drop(c2_reader);
+        srv2_task
+            .await
+            .map_err(|e| SemaError::Ipc(e.to_string()))??;
+        daemon_handle.shutdown().await?;
+        Ok(())
+    }
+}

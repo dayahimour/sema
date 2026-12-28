@@ -1,0 +1,12 @@
+[package]
+name = "sema-watcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Filesystem watcher for rogue edit and external conflict detection in Sema"
+
+[dependencies]
+
+[lints]
+workspace = true

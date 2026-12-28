@@ -1,0 +1,13 @@
+[package]
+name = "sema-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OS resource monitor, heavy-job semaphore queue, and port tracker for Sema"
+
+[dependencies]
+sema-core.workspace = true
+
+[lints]
+workspace = true
