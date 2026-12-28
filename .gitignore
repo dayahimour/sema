@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local Sema runtime artifacts
+.sema/handoffs/
+.sema/*.db
+.sema/*.db-wal
+.sema/*.db-shm
+.sema/*.sock
+.sema/*.log
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
