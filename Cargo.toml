@@ -25,9 +25,12 @@ anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 globset = "0.4"
+notify = "8.0"
+notify-debouncer-mini = "0.6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sysinfo = "0.33"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -38,6 +41,8 @@ uuid = { version = "1.11", features = ["serde", "v7"] }
 
 sema-core = { path = "crates/sema-core" }
 sema-store = { path = "crates/sema-store" }
+sema-guard = { path = "crates/sema-guard" }
+sema-watcher = { path = "crates/sema-watcher" }
 sema-daemon = { path = "crates/sema-daemon" }
 sema-mcp = { path = "crates/sema-mcp" }
 

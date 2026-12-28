@@ -8,10 +8,13 @@ description = "Persistent local coordinator daemon, Unix socket IPC server, and 
 
 [dependencies]
 sema-core.workspace = true
+sema-guard.workspace = true
 sema-store.workspace = true
+sema-watcher.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

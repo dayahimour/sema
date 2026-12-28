@@ -61,7 +61,7 @@ impl DaemonClient {
 
         let resp: IpcResponse = serde_json::from_str(line.trim())?;
         match resp {
-            IpcResponse::Ok { payload } => Ok(payload),
+            IpcResponse::Ok { payload } => Ok(*payload),
             IpcResponse::Err { code, message } => {
                 Err(SemaError::Ipc(format!("[{code}] {message}")))
             }

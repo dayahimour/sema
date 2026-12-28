@@ -39,17 +39,17 @@ Build iteratively. Each phase produces a working, testable, genuinely useful bin
 ## Phase 2 — Resource Guard, Heavy-Job Queue & Filesystem Watcher
 **Goal:** Prevent laptop freezes/reboots from parallel builds and detect rogue edits outside MCP.
 
-- [ ] Implement `sema-guard` using `sysinfo`:
+- [x] Implement `sema-guard` using `sysinfo`:
   - Live CPU %, available RAM MB, swap %, load average sampler.
   - Heavy-job semaphore with FIFO wait queue, configurable `max_heavy_slots`, `max_cpu_percent`, and `min_free_ram_mb`.
   - Managed command runner (`sema run -- <cmd>`) with process group (`PGID`) management and clean cleanup on signal/exit.
   - Active service & localhost port registry (`register_service` / `stop_service`).
   - Untracked heavy process detector inside managed workspace directories.
-- [ ] Expose `acquire_job_slot`, `release_job_slot`, `register_service`, `stop_service` in `sema-mcp`.
-- [ ] Implement `sema-watcher` using `notify`:
+- [x] Expose `acquire_job_slot`, `release_job_slot`, `register_service`, `stop_service` in `sema-mcp`.
+- [x] Implement `sema-watcher` using `notify`:
   - Detect external edits to exclusively leased files.
   - Log `conflict` events and attach warnings to the lease owner's next response.
-- [ ] **Verification:** Stress test launching 3 concurrent heavy commands through `sema run` / MCP and proving only 1 runs at a time while others queue cleanly and respect memory/CPU ceilings.
+- [x] **Verification:** Stress test launching 3 concurrent heavy commands through `sema run` / MCP and proving only 1 runs at a time while others queue cleanly and respect memory/CPU ceilings.
 
 ---
 

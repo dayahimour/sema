@@ -12,11 +12,12 @@ use sema_core::conflict::{
     LeaseSpec, leases_conflict, normalize_pattern, normalize_workspace_relative,
 };
 use sema_core::ipc::{
-    ActiveServiceView, AgentStatusView, ClaimFilesParams, ClaimFilesResult, LeaseListResult,
-    LeaseView, ListLeasesParams, LogNoteParams, LogNoteResult, OpenHandoffSummary,
-    RegisterAgentParams, RegisterAgentResult, ReleaseFilesParams, ReleaseFilesResult,
-    RunningJobView, UnlockLeaseParams, UnlockLeaseResult, WorkspaceStatusParams,
-    WorkspaceStatusResult,
+    AcquireJobSlotParams, ActiveServiceView, AgentStatusView, BlockingJobView, ClaimFilesParams,
+    ClaimFilesResult, LeaseListResult, LeaseView, ListLeasesParams, LogNoteParams, LogNoteResult,
+    OpenHandoffSummary, PortConflictView, RegisterAgentParams, RegisterAgentResult,
+    RegisterServiceParams, RegisterServiceResult, ReleaseFilesParams, ReleaseFilesResult,
+    RunningJobView, StopServiceParams, StopServiceResult, UnlockLeaseParams, UnlockLeaseResult,
+    WorkspaceStatusParams, WorkspaceStatusResult,
 };
 use sema_core::paths::canonicalize_workspace_root;
 use sema_core::{
@@ -919,12 +920,10 @@ impl SemaStore {
 
         let heavy_slots_used = u32::try_from(running_jobs.len()).unwrap_or(u32::MAX);
         let resources = ResourceSnapshot {
-            cpu_percent: 0.0,
-            ram_used_mb: 0,
-            ram_free_mb: 0,
             heavy_slots_used,
             heavy_slots_max: config.resources.max_heavy_slots,
             can_run_heavy_job: heavy_slots_used < config.resources.max_heavy_slots,
+            ..ResourceSnapshot::default()
         };
 
         tx.commit().map_err(map_sql_err)?;
@@ -1190,6 +1189,467 @@ impl SemaStore {
             disconnected_agents,
             released_dead_agent_leases,
         })
+    }
+
+    /// Records a newly granted heavy job as `running` in SQLite and logs `job_start`.
+    pub fn record_heavy_job_running(
+        &mut self,
+        req: &AcquireJobSlotParams,
+        now: i64,
+    ) -> Result<String> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+        let ws_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| root_str.clone());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let ws = ensure_workspace_tx(&tx, &root_str, &ws_name, now)?;
+
+        let owner_name = match req.agent_id.as_deref() {
+            Some(aid) => tx
+                .query_row(
+                    "SELECT display_name FROM agents WHERE id = ?1",
+                    params![aid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .unwrap_or_else(|| "cli".to_string()),
+            None => "cli".to_string(),
+        };
+
+        let job_id = format!("job_{}", Uuid::now_v7());
+        tx.execute(
+            "INSERT INTO heavy_jobs
+             (id, workspace_id, agent_id, command, category, pid, pgid, status, cpu_weight, ports_json, queued_at, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', 1, '[]', ?8, ?8)",
+            params![
+                &job_id,
+                &ws.id,
+                &req.agent_id,
+                &req.command,
+                req.category.as_str(),
+                req.pid.map(i64::from),
+                req.pgid.map(i64::from),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6)",
+            params![
+                &ws.id,
+                &req.agent_id,
+                &owner_name,
+                EventType::JobStart.as_str(),
+                format!("Started {}: {}", req.category.as_str(), req.command),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(job_id)
+    }
+
+    /// Marks a heavy job as `completed`, `failed`, or `cancelled` and logs `job_end`.
+    pub fn finish_heavy_job(
+        &mut self,
+        job_id: &str,
+        exit_code: Option<i32>,
+        cancelled: bool,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let meta: Option<(String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT workspace_id, agent_id, command FROM heavy_jobs WHERE id = ?1 AND status = 'running'",
+                params![job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some((workspace_id, agent_id, command)) = meta else {
+            return Ok(false);
+        };
+
+        let status = if cancelled {
+            "cancelled"
+        } else if exit_code.is_some_and(|c| c != 0) {
+            "failed"
+        } else {
+            "completed"
+        };
+
+        tx.execute(
+            "UPDATE heavy_jobs SET status = ?1, finished_at = ?2, exit_code = ?3 WHERE id = ?4",
+            params![status, now, exit_code, job_id],
+        )
+        .map_err(map_sql_err)?;
+
+        let owner_name = match agent_id.as_deref() {
+            Some(aid) => tx
+                .query_row(
+                    "SELECT display_name FROM agents WHERE id = ?1",
+                    params![aid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .unwrap_or_else(|| "cli".to_string()),
+            None => "cli".to_string(),
+        };
+
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6)",
+            params![
+                &workspace_id,
+                agent_id,
+                &owner_name,
+                EventType::JobEnd.as_str(),
+                format!("Finished ({status}): {command}"),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(true)
+    }
+
+    /// Lists all currently running non-dev-server heavy jobs across the machine.
+    pub fn list_running_heavy_jobs(&mut self, now: i64) -> Result<Vec<BlockingJobView>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT COALESCE(a.display_name, 'cli'), j.command, COALESCE(j.started_at, j.queued_at)
+                 FROM heavy_jobs j
+                 LEFT JOIN agents a ON a.id = j.agent_id
+                 WHERE j.status = 'running' AND j.category != 'dev_server'
+                 ORDER BY j.started_at ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (owner, command, started_at) = row.map_err(map_sql_err)?;
+            out.push(BlockingJobView {
+                owner,
+                command,
+                running_secs: (now - started_at).max(0),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Registers a long-running background service (e.g., dev server) and checks localhost port conflicts.
+    pub fn register_service(
+        &mut self,
+        req: &RegisterServiceParams,
+        now: i64,
+    ) -> Result<RegisterServiceResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+        let ws_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| root_str.clone());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let ws = ensure_workspace_tx(&tx, &root_str, &ws_name, now)?;
+
+        // Check existing running services across all workspaces for localhost port collisions.
+        let mut port_conflicts = Vec::new();
+        if !req.ports.is_empty() {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT j.id, COALESCE(a.display_name, 'cli'), j.command, j.ports_json
+                     FROM heavy_jobs j
+                     LEFT JOIN agents a ON a.id = j.agent_id
+                     WHERE j.status = 'running' AND j.category = 'dev_server'",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+
+            for row in rows {
+                let (svc_id, owner, command, ports_json) = row.map_err(map_sql_err)?;
+                let existing_ports: Vec<u16> = ports_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                for &port in &req.ports {
+                    if existing_ports.contains(&port) {
+                        port_conflicts.push(PortConflictView {
+                            port,
+                            owner: owner.clone(),
+                            command: command.clone(),
+                            service_id: svc_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let owner_name = match req.agent_id.as_deref() {
+            Some(aid) => tx
+                .query_row(
+                    "SELECT display_name FROM agents WHERE id = ?1",
+                    params![aid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .unwrap_or_else(|| "cli".to_string()),
+            None => "cli".to_string(),
+        };
+
+        let service_id = format!("svc_{}", Uuid::now_v7());
+        let ports_json = serde_json::to_string(&req.ports)?;
+        tx.execute(
+            "INSERT INTO heavy_jobs
+             (id, workspace_id, agent_id, command, category, pid, pgid, status, cpu_weight, ports_json, queued_at, started_at)
+             VALUES (?1, ?2, ?3, ?4, 'dev_server', ?5, NULL, 'running', 0, ?6, ?7, ?7)",
+            params![
+                &service_id,
+                &ws.id,
+                &req.agent_id,
+                &req.command,
+                req.pid.map(i64::from),
+                &ports_json,
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        let summary = match req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(note) => format!(
+                "Started service '{}' on {:?} ({note})",
+                req.command, req.ports
+            ),
+            None => format!("Started service '{}' on {:?}", req.command, req.ports),
+        };
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, '[]', ?5, ?6)",
+            params![
+                &ws.id,
+                &req.agent_id,
+                &owner_name,
+                EventType::JobStart.as_str(),
+                summary,
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(RegisterServiceResult {
+            service_id,
+            ports: req.ports.clone(),
+            port_conflicts,
+        })
+    }
+
+    /// Marks a registered background service as stopped.
+    pub fn stop_service(&mut self, req: &StopServiceParams, now: i64) -> Result<StopServiceResult> {
+        let stopped = self.finish_heavy_job(&req.service_id, Some(0), false, now)?;
+        Ok(StopServiceResult { stopped })
+    }
+
+    /// Reaps running heavy jobs and services whose OS PID is no longer alive.
+    /// Returns the IDs of reaped non-dev-server heavy jobs so the semaphore can release their slots.
+    pub fn reap_dead_jobs<F>(&mut self, now: i64, mut is_pid_alive: F) -> Result<Vec<String>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let mut candidates = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, category, pid FROM heavy_jobs WHERE status = 'running' AND pid IS NOT NULL",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(map_sql_err)?;
+            for row in rows {
+                candidates.push(row.map_err(map_sql_err)?);
+            }
+        }
+
+        let mut reaped_heavy_ids = Vec::new();
+        for (job_id, category, pid_raw) in candidates {
+            if let Ok(pid) = u32::try_from(pid_raw)
+                && !is_pid_alive(pid)
+            {
+                tx.execute(
+                    "UPDATE heavy_jobs SET status = 'cancelled', finished_at = ?1 WHERE id = ?2",
+                    params![now, &job_id],
+                )
+                .map_err(map_sql_err)?;
+                if category != "dev_server" {
+                    reaped_heavy_ids.push(job_id);
+                }
+            }
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(reaped_heavy_ids)
+    }
+
+    /// Returns all known workspace root paths for filesystem watching and rogue process scanning.
+    pub fn list_workspace_roots(&mut self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT root_path FROM workspaces ORDER BY created_at ASC")
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(map_sql_err)?;
+        let mut roots = Vec::new();
+        for row in rows {
+            roots.push(row.map_err(map_sql_err)?);
+        }
+        Ok(roots)
+    }
+
+    /// Returns PIDs of currently running managed jobs/services so rogue process detection ignores them.
+    pub fn list_tracked_job_pids(&mut self) -> Result<Vec<u32>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pid FROM heavy_jobs WHERE status = 'running' AND pid IS NOT NULL")
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(map_sql_err)?;
+        let mut pids = Vec::new();
+        for row in rows {
+            if let Ok(pid) = u32::try_from(row.map_err(map_sql_err)?) {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+
+    /// Checks whether an externally modified file collides with any active exclusive lease in
+    /// `workspace_root`. Logs a `conflict` event and returns `(agent_id, warning_banner)` pairs.
+    pub fn record_external_conflict_if_leased(
+        &mut self,
+        workspace_root: &str,
+        rel_path: &str,
+        now: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let Ok(norm_path) = normalize_pattern(rel_path) else {
+            return Ok(Vec::new());
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let ws_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM workspaces WHERE root_path = ?1",
+                params![workspace_root],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some(ws_id) = ws_id else {
+            return Ok(Vec::new());
+        };
+
+        let active_leases = load_active_leases_tx(&tx, &ws_id, now)?;
+        let mut warnings = Vec::new();
+        let probe = LeaseSpec {
+            agent_id: "__fs_watcher__",
+            worktree_path: None,
+            mode: LeaseMode::Exclusive,
+            pattern: &norm_path,
+        };
+
+        for lease in active_leases {
+            if lease.mode != LeaseMode::Exclusive {
+                continue;
+            }
+            let held = LeaseSpec {
+                agent_id: &lease.agent_id,
+                worktree_path: lease.worktree_path.as_deref(),
+                mode: lease.mode,
+                pattern: &lease.path_pattern,
+            };
+            if leases_conflict(&probe, &held)? {
+                let banner = format!(
+                    "WARNING: {norm_path} was modified externally while leased by {} ({}) — re-read before overwriting",
+                    lease.owner_display_name, lease.path_pattern
+                );
+                let paths_json = serde_json::to_string(&[&norm_path])?;
+                tx.execute(
+                    "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+                     VALUES (?1, NULL, 'fs-watcher', ?2, ?3, ?4, ?5)",
+                    params![
+                        &ws_id,
+                        EventType::Conflict.as_str(),
+                        paths_json,
+                        &banner,
+                        now
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                warnings.push((lease.agent_id, banner));
+            }
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(warnings)
     }
 }
 

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ActivityEvent, AgentStatus, LeaseConflict, LeaseMode, ResourceSnapshot};
+use crate::model::{
+    ActivityEvent, AgentStatus, JobCategory, LeaseConflict, LeaseMode, ResourceSnapshot,
+};
 
 /// IPC request envelope sent from CLI / MCP bridge / hooks to `sema-daemon`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +17,11 @@ pub enum IpcRequest {
     LogNote(LogNoteParams),
     ListLeases(ListLeasesParams),
     UnlockLease(UnlockLeaseParams),
+    AcquireJobSlot(AcquireJobSlotParams),
+    ReleaseJobSlot(ReleaseJobSlotParams),
+    RegisterService(RegisterServiceParams),
+    StopService(StopServiceParams),
+    SystemResources,
     Heartbeat { agent_id: String },
     DisconnectAgent { agent_id: String },
 }
@@ -23,8 +30,17 @@ pub enum IpcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
-    Ok { payload: IpcPayload },
+    Ok { payload: Box<IpcPayload> },
     Err { code: String, message: String },
+}
+
+impl IpcResponse {
+    #[must_use]
+    pub fn ok(payload: IpcPayload) -> Self {
+        Self::Ok {
+            payload: Box::new(payload),
+        }
+    }
 }
 
 /// Typed payload variants inside `IpcResponse::Ok`.
@@ -44,6 +60,11 @@ pub enum IpcPayload {
     LogNote(LogNoteResult),
     LeaseList(LeaseListResult),
     UnlockLease(UnlockLeaseResult),
+    AcquireJobSlot(AcquireJobSlotResult),
+    ReleaseJobSlot(ReleaseJobSlotResult),
+    RegisterService(RegisterServiceResult),
+    StopService(StopServiceResult),
+    SystemResources(ResourceSnapshot),
 }
 
 // --- Request & Response DTOs aligned with docs/MCP_SPEC.md ---
@@ -233,4 +254,109 @@ pub struct UnlockLeaseParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnlockLeaseResult {
     pub unlocked_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcquireJobSlotParams {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub workspace_path: String,
+    pub command: String,
+    #[serde(default)]
+    pub category: JobCategory,
+    #[serde(default = "default_wait_true")]
+    pub wait: bool,
+    #[serde(default = "default_wait_timeout")]
+    pub wait_timeout_secs: u64,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub pgid: Option<u32>,
+}
+
+const fn default_wait_true() -> bool {
+    true
+}
+
+const fn default_wait_timeout() -> u64 {
+    120
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockingJobView {
+    pub owner: String,
+    pub command: String,
+    pub running_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AcquireJobSlotResult {
+    Granted {
+        granted: bool,
+        job_id: String,
+        cpu_percent: f32,
+        ram_free_mb: u64,
+    },
+    Denied {
+        granted: bool,
+        reason: String,
+        blocking_jobs: Vec<BlockingJobView>,
+        resources: ResourceSnapshot,
+        advice: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseJobSlotParams {
+    pub job_id: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseJobSlotResult {
+    pub released: bool,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterServiceParams {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub workspace_path: String,
+    pub command: String,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortConflictView {
+    pub port: u16,
+    pub owner: String,
+    pub command: String,
+    pub service_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterServiceResult {
+    pub service_id: String,
+    pub ports: Vec<u16>,
+    pub port_conflicts: Vec<PortConflictView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopServiceParams {
+    pub service_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopServiceResult {
+    pub stopped: bool,
 }

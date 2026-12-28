@@ -1,10 +1,11 @@
 //! Stateless MCP stdio bridge translating JSON-RPC 2.0 tool/resource calls into `sema-daemon` IPC.
 
 use sema_core::ipc::{
-    ClaimFilesParams, IpcPayload, IpcRequest, LogNoteParams, RegisterAgentParams,
-    ReleaseFilesParams, WorkspaceStatusParams,
+    AcquireJobSlotParams, ClaimFilesParams, IpcPayload, IpcRequest, LogNoteParams,
+    RegisterAgentParams, RegisterServiceParams, ReleaseFilesParams, ReleaseJobSlotParams,
+    StopServiceParams, WorkspaceStatusParams,
 };
-use sema_core::{LeaseMode, Result, SemaError};
+use sema_core::{JobCategory, LeaseMode, Result, SemaError};
 use sema_daemon::DaemonClient;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -212,6 +213,10 @@ impl McpServer {
             "claim_files" => self.tool_claim_files(args).await,
             "release_files" => self.tool_release_files(args).await,
             "log_note" => self.tool_log_note(args).await,
+            "acquire_job_slot" => self.tool_acquire_job_slot(args).await,
+            "release_job_slot" => self.tool_release_job_slot(args).await,
+            "register_service" => self.tool_register_service(args).await,
+            "stop_service" => self.tool_stop_service(args).await,
             unknown => {
                 return JsonRpcResponse::err(
                     id,
@@ -305,6 +310,33 @@ impl McpServer {
                             json!({
                                 "contents": [{
                                     "uri": "sema://workspace/activity",
+                                    "mimeType": "application/json",
+                                    "text": text
+                                }]
+                            }),
+                        )
+                    }
+                    Ok(other) => JsonRpcResponse::err(
+                        id,
+                        ERR_INTERNAL,
+                        format!("unexpected daemon response: {other:?}"),
+                    ),
+                    Err(err) => JsonRpcResponse::err(id, ERR_INTERNAL, err.to_string()),
+                }
+            }
+            "sema://system/resources" => {
+                match self
+                    .daemon
+                    .send_or_autostart(&IpcRequest::SystemResources)
+                    .await
+                {
+                    Ok(IpcPayload::SystemResources(res)) => {
+                        let text = serde_json::to_string_pretty(&res).unwrap_or_default();
+                        JsonRpcResponse::ok(
+                            id,
+                            json!({
+                                "contents": [{
+                                    "uri": "sema://system/resources",
                                     "mimeType": "application/json",
                                     "text": text
                                 }]
@@ -500,6 +532,135 @@ impl McpServer {
         }
     }
 
+    async fn tool_acquire_job_slot(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            command: String,
+            #[serde(default)]
+            category: JobCategory,
+            #[serde(default = "default_true")]
+            wait: bool,
+            #[serde(default = "default_timeout")]
+            wait_timeout_secs: u64,
+            workspace_path: Option<String>,
+        }
+        const fn default_true() -> bool {
+            true
+        }
+        const fn default_timeout() -> u64 {
+            120
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let agent_id = self.ensure_registered(&ws).await?;
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::AcquireJobSlot(AcquireJobSlotParams {
+                agent_id: Some(agent_id),
+                workspace_path: ws,
+                command: parsed.command,
+                category: parsed.category,
+                wait: parsed.wait,
+                wait_timeout_secs: parsed.wait_timeout_secs,
+                pid: Some(std::process::id()),
+                pgid: None,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::AcquireJobSlot(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_release_job_slot(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            job_id: String,
+            exit_code: Option<i32>,
+            #[serde(default)]
+            cancelled: bool,
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::ReleaseJobSlot(ReleaseJobSlotParams {
+                job_id: parsed.job_id,
+                exit_code: parsed.exit_code,
+                cancelled: parsed.cancelled,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::ReleaseJobSlot(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_register_service(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            command: String,
+            #[serde(default)]
+            ports: Vec<u16>,
+            pid: Option<u32>,
+            note: Option<String>,
+            workspace_path: Option<String>,
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let agent_id = self.ensure_registered(&ws).await?;
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::RegisterService(RegisterServiceParams {
+                agent_id: Some(agent_id),
+                workspace_path: ws,
+                command: parsed.command,
+                ports: parsed.ports,
+                pid: parsed.pid,
+                note: parsed.note,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::RegisterService(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_stop_service(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            service_id: String,
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::StopService(StopServiceParams {
+                service_id: parsed.service_id,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::StopService(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
     fn active_workspace_path(&self, override_path: Option<String>) -> String {
         override_path
             .filter(|s| !s.trim().is_empty())
@@ -655,7 +816,7 @@ mod tests {
         .await?;
         assert_eq!(init2["result"]["serverInfo"]["name"], "sema");
 
-        // 2. Verify tools/list exposes all 5 Phase 1 tools.
+        // 2. Verify tools/list exposes all 9 Phase 1 + Phase 2 tools.
         let tools_resp = rpc_call(
             &mut c1_in,
             &mut c1_reader,
@@ -665,7 +826,7 @@ mod tests {
         let tools = tools_resp["result"]["tools"]
             .as_array()
             .ok_or_else(|| SemaError::Protocol("tools/list missing array".to_string()))?;
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 9);
 
         // 3. Client 1 lazily registers & claims `src/auth/**`.
         let claim1_resp = rpc_call(
@@ -773,6 +934,306 @@ mod tests {
 
         drop(c2_in);
         drop(c2_reader);
+        srv2_task
+            .await
+            .map_err(|e| SemaError::Ipc(e.to_string()))??;
+        daemon_handle.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_resource_guard_services_and_external_edit_warning_work_end_to_end() -> Result<()> {
+        let runtime_dir = tempfile::tempdir()?;
+        let ws_dir = tempfile::tempdir()?;
+        let ws_root = std::fs::canonicalize(ws_dir.path())?;
+        std::fs::create_dir_all(ws_root.join("src"))?;
+        let ws_path = ws_root.to_string_lossy().to_string();
+
+        // Use relaxed RAM/CPU thresholds so CI/busy laptops test slot serialization deterministically.
+        let mut cfg = SemaConfig::default();
+        cfg.resources.max_heavy_slots = 1;
+        cfg.resources.max_cpu_percent = 100.0;
+        cfg.resources.min_free_ram_mb = 1;
+
+        let paths = RuntimePaths::from_dir(runtime_dir.path());
+        let daemon_handle = DaemonServer::new(paths.clone(), cfg)
+            .spawn_background()
+            .await?;
+
+        let (mut c1_in, s1_in) = duplex(8192);
+        let (s1_out, c1_out) = duplex(8192);
+        let mut c1_reader = BufReader::new(c1_out);
+        let mut srv1 = McpServer::new(
+            DaemonClient::new(paths.clone()),
+            ws_path.clone(),
+            "antigravity".to_string(),
+        );
+        let srv1_task =
+            tokio::spawn(async move { srv1.run_io(BufReader::new(s1_in), s1_out).await });
+
+        let (mut c2_in, s2_in) = duplex(8192);
+        let (s2_out, c2_out) = duplex(8192);
+        let mut c2_reader = BufReader::new(c2_out);
+        let mut srv2 = McpServer::new(
+            DaemonClient::new(paths.clone()),
+            ws_path.clone(),
+            "claude-code".to_string(),
+        );
+        let srv2_task =
+            tokio::spawn(async move { srv2.run_io(BufReader::new(s2_in), s2_out).await });
+
+        // 1. Client 1 acquires heavy job slot.
+        let j1_resp = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_job_slot",
+                    "arguments": {
+                        "command": "cargo test --workspace",
+                        "category": "test",
+                        "wait": false
+                    }
+                }
+            }),
+        )
+        .await?;
+        let j1 = extract_tool_json(&j1_resp)?;
+        assert_eq!(j1["granted"], true);
+        let job_id = j1["job_id"]
+            .as_str()
+            .ok_or_else(|| SemaError::Protocol("missing job_id".to_string()))?
+            .to_string();
+
+        // 2. Client 2 tries acquiring with wait=false -> denied with heavy_slot_busy and blocking_jobs!
+        let j2_denied_resp = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_job_slot",
+                    "arguments": {
+                        "command": "cargo build --release",
+                        "category": "build",
+                        "wait": false
+                    }
+                }
+            }),
+        )
+        .await?;
+        let j2_denied = extract_tool_json(&j2_denied_resp)?;
+        assert_eq!(j2_denied["granted"], false);
+        assert_eq!(j2_denied["reason"], "heavy_slot_busy");
+        assert_eq!(
+            j2_denied["blocking_jobs"][0]["command"],
+            "cargo test --workspace"
+        );
+
+        // 3. Client 1 releases slot -> Client 2 succeeds!
+        let rel_resp = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "release_job_slot",
+                    "arguments": { "job_id": job_id, "exit_code": 0 }
+                }
+            }),
+        )
+        .await?;
+        let rel = extract_tool_json(&rel_resp)?;
+        assert_eq!(rel["released"], true);
+
+        let j2_ok_resp = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "acquire_job_slot",
+                    "arguments": {
+                        "command": "cargo build --release",
+                        "category": "build",
+                        "wait": false
+                    }
+                }
+            }),
+        )
+        .await?;
+        let j2_ok = extract_tool_json(&j2_ok_resp)?;
+        assert_eq!(j2_ok["granted"], true);
+        let job2_id = j2_ok["job_id"]
+            .as_str()
+            .ok_or_else(|| SemaError::Protocol("missing job2_id".to_string()))?
+            .to_string();
+        let _ = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "release_job_slot",
+                    "arguments": { "job_id": job2_id, "exit_code": 0 }
+                }
+            }),
+        )
+        .await?;
+
+        // 4. Port conflict detection via register_service / stop_service.
+        let svc1_resp = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "register_service",
+                    "arguments": {
+                        "command": "npm run dev",
+                        "ports": [3000],
+                        "note": "Vite frontend"
+                    }
+                }
+            }),
+        )
+        .await?;
+        let svc1 = extract_tool_json(&svc1_resp)?;
+        assert_eq!(svc1["port_conflicts"].as_array().map(Vec::len), Some(0));
+        let svc1_id = svc1["service_id"]
+            .as_str()
+            .ok_or_else(|| SemaError::Protocol("missing service_id".to_string()))?
+            .to_string();
+
+        let svc2_resp = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "register_service",
+                    "arguments": {
+                        "command": "vite --port 3000",
+                        "ports": [3000]
+                    }
+                }
+            }),
+        )
+        .await?;
+        let svc2 = extract_tool_json(&svc2_resp)?;
+        assert_eq!(svc2["port_conflicts"][0]["port"], 3000);
+        assert_eq!(svc2["port_conflicts"][0]["owner"], "antigravity#1");
+
+        let stop_resp = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "stop_service",
+                    "arguments": { "service_id": svc1_id }
+                }
+            }),
+        )
+        .await?;
+        let stop = extract_tool_json(&stop_resp)?;
+        assert_eq!(stop["stopped"], true);
+
+        // 5. Read `sema://system/resources` MCP resource.
+        let sys_res = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": { "uri": "sema://system/resources" }
+            }),
+        )
+        .await?;
+        assert_eq!(
+            sys_res["result"]["contents"][0]["uri"],
+            "sema://system/resources"
+        );
+
+        // 6. Claim a file and modify it externally -> watcher delivers warning banner!
+        let _ = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "claim_files",
+                    "arguments": {
+                        "paths": ["src/auth.rs"],
+                        "intent": "Editing auth"
+                    }
+                }
+            }),
+        )
+        .await?;
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        std::fs::write(ws_root.join("src/auth.rs"), "// rogue external edit\n")?;
+
+        let mut saw_warning = false;
+        for attempt in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let status_resp = rpc_call(
+                &mut c1_in,
+                &mut c1_reader,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + attempt,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "workspace_status",
+                        "arguments": {}
+                    }
+                }),
+            )
+            .await?;
+            let status_json = extract_tool_json(&status_resp)?;
+            if let Some(warnings) = status_json["warnings"].as_array()
+                && warnings
+                    .iter()
+                    .any(|w| w.as_str().is_some_and(|s| s.contains("src/auth.rs")))
+            {
+                saw_warning = true;
+                break;
+            }
+        }
+        assert!(
+            saw_warning,
+            "expected external edit warning banner for leased src/auth.rs"
+        );
+
+        drop(c1_in);
+        drop(c1_reader);
+        drop(c2_in);
+        drop(c2_reader);
+        srv1_task
+            .await
+            .map_err(|e| SemaError::Ipc(e.to_string()))??;
         srv2_task
             .await
             .map_err(|e| SemaError::Ipc(e.to_string()))??;

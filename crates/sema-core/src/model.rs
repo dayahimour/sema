@@ -312,15 +312,34 @@ pub struct Handoff {
     pub picked_up_at: Option<i64>,
 }
 
+/// Untracked heavy OS process detected inside a managed workspace directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UntrackedHeavyProcess {
+    pub pid: u32,
+    pub name: String,
+    pub command: String,
+    pub workspace_root: String,
+    pub cpu_percent: f32,
+    pub memory_mb: u64,
+}
+
 /// Point-in-time system resource telemetry exposed in `workspace_status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
     pub cpu_percent: f32,
     pub ram_used_mb: u64,
     pub ram_free_mb: u64,
+    #[serde(default)]
+    pub swap_used_mb: u64,
+    #[serde(default)]
+    pub swap_total_mb: u64,
+    #[serde(default)]
+    pub load_avg_1m: f64,
     pub heavy_slots_used: u32,
     pub heavy_slots_max: u32,
     pub can_run_heavy_job: bool,
+    #[serde(default)]
+    pub untracked_heavy_processes: Vec<UntrackedHeavyProcess>,
 }
 
 impl Default for ResourceSnapshot {
@@ -329,9 +348,13 @@ impl Default for ResourceSnapshot {
             cpu_percent: 0.0,
             ram_used_mb: 0,
             ram_free_mb: 0,
+            swap_used_mb: 0,
+            swap_total_mb: 0,
+            load_avg_1m: 0.0,
             heavy_slots_used: 0,
             heavy_slots_max: 1,
             can_run_heavy_job: true,
+            untracked_heavy_processes: Vec::new(),
         }
     }
 }

@@ -8,6 +8,8 @@ description = "OS resource monitor, heavy-job semaphore queue, and port tracker 
 
 [dependencies]
 sema-core.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

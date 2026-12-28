@@ -16,6 +16,7 @@ pub use error::{Result, SemaError};
 pub use ipc::{IpcPayload, IpcRequest, IpcResponse};
 pub use model::{
     ActivityEvent, Agent, AgentStatus, EventType, FileLease, Handoff, HandoffStatus, HeavyJob,
-    JobCategory, JobStatus, LeaseConflict, LeaseMode, ResourceSnapshot, Workspace,
+    JobCategory, JobStatus, LeaseConflict, LeaseMode, ResourceSnapshot, UntrackedHeavyProcess,
+    Workspace,
 };
 pub use paths::RuntimePaths;

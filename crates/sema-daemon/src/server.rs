@@ -1,17 +1,26 @@
-//! Async Unix Domain Socket IPC server and background lease reaper.
+//! Async Unix Domain Socket IPC server, telemetry loop, filesystem watcher, and lease reaper.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sema_core::ipc::{IpcPayload, IpcRequest, IpcResponse};
+use sema_core::ipc::{
+    AcquireJobSlotParams, AcquireJobSlotResult, IpcPayload, IpcRequest, IpcResponse,
+    ReleaseJobSlotResult,
+};
+use sema_core::paths::canonicalize_workspace_root;
 use sema_core::{Result, RuntimePaths, SemaConfig, SemaError};
+use sema_guard::{AcquireOutcome, HeavyJobQueue, ResourceMonitor};
 use sema_store::{SemaStore, now_unix_secs};
+use sema_watcher::{FsChangeEvent, WorkspaceWatcher};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use crate::process::is_pid_alive;
 
@@ -32,6 +41,37 @@ impl DaemonHandle {
         self.join
             .await
             .map_err(|err| SemaError::Ipc(format!("daemon task join error: {err}")))?
+    }
+}
+
+#[derive(Clone)]
+struct DaemonState {
+    store: Arc<Mutex<SemaStore>>,
+    job_queue: HeavyJobQueue,
+    watcher: Arc<Mutex<WorkspaceWatcher>>,
+    pending_warnings: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    started_at: Instant,
+    default_ttl_secs: u64,
+}
+
+impl DaemonState {
+    fn ensure_watching(&self, workspace_path: &str) {
+        if let Ok(root) = canonicalize_workspace_root(Path::new(workspace_path))
+            && let Ok(mut watcher) = self.watcher.lock()
+            && let Err(err) = watcher.watch_workspace(&root)
+        {
+            debug!(workspace = %root.display(), error = %err, "could not watch workspace");
+        }
+    }
+
+    fn drain_warnings_for(&self, agent_id: Option<&str>) -> Vec<String> {
+        let Ok(mut map) = self.pending_warnings.lock() else {
+            return Vec::new();
+        };
+        match agent_id {
+            Some(aid) => map.remove(aid).unwrap_or_default(),
+            None => map.values().flat_map(|v| v.iter().cloned()).collect(),
+        }
     }
 }
 
@@ -110,52 +150,65 @@ impl DaemonServer {
             }
         };
 
-        let started_at = Instant::now();
+        let (fs_tx, fs_rx) = mpsc::channel::<FsChangeEvent>(256);
+        let mut watcher = WorkspaceWatcher::new(Duration::from_millis(200), fs_tx);
         let store = Arc::new(Mutex::new(store));
 
-        // Spawn background lease & dead-agent reaper.
-        let reaper_store = Arc::clone(&store);
-        let reaper_interval = Duration::from_secs(self.config.leases.reaper_interval_secs);
-        let agent_stale_secs = self.config.leases.agent_stale_secs;
-        let mut reaper_shutdown = shutdown_rx.clone();
-        let reaper_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(reaper_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let store_clone = Arc::clone(&reaper_store);
-                        let res = tokio::task::spawn_blocking(move || {
-                            let Ok(mut guard) = store_clone.lock() else {
-                                return Err(SemaError::Storage("store mutex poisoned".to_string()));
-                            };
-                            guard.reap_expired(now_unix_secs(), agent_stale_secs, is_pid_alive)
-                        })
-                        .await;
-
-                        match res {
-                            Ok(Ok(report)) => {
-                                if report.expired_leases > 0 || report.disconnected_agents > 0 {
-                                    info!(
-                                        expired_leases = report.expired_leases,
-                                        disconnected_agents = report.disconnected_agents,
-                                        released_dead_leases = report.released_dead_agent_leases,
-                                        "reaper cleaned up stale state"
-                                    );
-                                }
-                            }
-                            Ok(Err(err)) => warn!(error = %err, "reaper pass failed"),
-                            Err(err) => warn!(error = %err, "reaper task join failed"),
-                        }
-                    }
-                    _ = reaper_shutdown.changed() => {
-                        if *reaper_shutdown.borrow() {
-                            break;
-                        }
-                    }
-                }
+        // Watch any pre-existing workspaces recorded in SQLite.
+        if let Ok(mut guard) = store.lock()
+            && let Ok(roots) = guard.list_workspace_roots()
+        {
+            for root in roots {
+                let _ = watcher.watch_workspace(Path::new(&root));
             }
-        });
+        }
+
+        let job_queue = HeavyJobQueue::new(self.config.resources.clone());
+        let state = DaemonState {
+            store: Arc::clone(&store),
+            job_queue: job_queue.clone(),
+            watcher: Arc::new(Mutex::new(watcher)),
+            pending_warnings: Arc::new(Mutex::new(HashMap::new())),
+            started_at: Instant::now(),
+            default_ttl_secs: self.config.leases.default_ttl_secs,
+        };
+
+        // Take one immediate initial telemetry sample so `workspace_status` has real RAM/CPU right away.
+        {
+            let init_queue = job_queue.clone();
+            let init_cfg = self.config.resources.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut monitor = ResourceMonitor::new();
+                let sample = monitor.sample(&init_cfg, &[], &HashSet::new());
+                init_queue.update_telemetry(sample);
+            })
+            .await;
+        }
+
+        // Spawn background OS telemetry sampler (every 2s).
+        let telemetry_handle = spawn_telemetry_loop(
+            Arc::clone(&store),
+            job_queue.clone(),
+            self.config.resources.clone(),
+            shutdown_rx.clone(),
+        );
+
+        // Spawn background lease + dead-agent + dead-job reaper.
+        let reaper_handle = spawn_reaper_loop(
+            Arc::clone(&store),
+            job_queue,
+            Duration::from_secs(self.config.leases.reaper_interval_secs),
+            self.config.leases.agent_stale_secs,
+            shutdown_rx.clone(),
+        );
+
+        // Spawn filesystem watcher conflict consumer.
+        let watcher_handle = spawn_fs_watcher_consumer(
+            fs_rx,
+            Arc::clone(&store),
+            Arc::clone(&state.pending_warnings),
+            shutdown_rx.clone(),
+        );
 
         info!(
             socket = %self.paths.socket_path.display(),
@@ -164,21 +217,17 @@ impl DaemonServer {
             "sema-daemon listening"
         );
 
-        let default_ttl = self.config.leases.default_ttl_secs;
-
         loop {
             tokio::select! {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _addr)) => {
-                            let conn_store = Arc::clone(&store);
+                            let conn_state = state.clone();
                             let conn_shutdown = shutdown_tx.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = handle_connection(
                                     stream,
-                                    conn_store,
-                                    started_at,
-                                    default_ttl,
+                                    conn_state,
                                     conn_shutdown,
                                 ).await {
                                     debug!(error = %err, "ipc client connection ended with error");
@@ -199,7 +248,9 @@ impl DaemonServer {
             }
         }
 
+        telemetry_handle.abort();
         reaper_handle.abort();
+        watcher_handle.abort();
         cleanup_runtime_files(&self.paths);
         Ok(())
     }
@@ -255,11 +306,173 @@ fn cleanup_runtime_files(paths: &RuntimePaths) {
     let _ = std::fs::remove_file(&paths.pid_path);
 }
 
+fn spawn_telemetry_loop(
+    store: Arc<Mutex<SemaStore>>,
+    job_queue: HeavyJobQueue,
+    resource_config: sema_core::ResourceConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let monitor = Arc::new(Mutex::new(ResourceMonitor::new()));
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let store_c = Arc::clone(&store);
+                    let monitor_c = Arc::clone(&monitor);
+                    let cfg_c = resource_config.clone();
+                    let queue_c = job_queue.clone();
+
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let (workspaces, tracked_pids) = match store_c.lock() {
+                            Ok(mut guard) => {
+                                let ws = guard.list_workspace_roots().unwrap_or_default();
+                                let pids: HashSet<u32> = guard
+                                    .list_tracked_job_pids()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .collect();
+                                (ws, pids)
+                            }
+                            Err(_) => return,
+                        };
+                        if let Ok(mut mon) = monitor_c.lock() {
+                            let sample = mon.sample(&cfg_c, &workspaces, &tracked_pids);
+                            queue_c.update_telemetry(sample);
+                        }
+                    })
+                    .await;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_reaper_loop(
+    store: Arc<Mutex<SemaStore>>,
+    job_queue: HeavyJobQueue,
+    interval: Duration,
+    agent_stale_secs: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let store_clone = Arc::clone(&store);
+                    let queue_clone = job_queue.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let Ok(mut guard) = store_clone.lock() else {
+                            return Err(SemaError::Storage("store mutex poisoned".to_string()));
+                        };
+                        let now = now_unix_secs();
+                        let lease_report = guard.reap_expired(now, agent_stale_secs, is_pid_alive)?;
+                        let dead_jobs = guard.reap_dead_jobs(now, is_pid_alive)?;
+                        Ok((lease_report, dead_jobs))
+                    })
+                    .await;
+
+                    match res {
+                        Ok(Ok((report, dead_jobs))) => {
+                            if !dead_jobs.is_empty() {
+                                queue_clone.release_many(&dead_jobs);
+                                info!(reaped_jobs = dead_jobs.len(), "reaper freed dead heavy job slots");
+                            }
+                            if report.expired_leases > 0 || report.disconnected_agents > 0 {
+                                info!(
+                                    expired_leases = report.expired_leases,
+                                    disconnected_agents = report.disconnected_agents,
+                                    released_dead_leases = report.released_dead_agent_leases,
+                                    "reaper cleaned up stale state"
+                                );
+                            }
+                        }
+                        Ok(Err(err)) => warn!(error = %err, "reaper pass failed"),
+                        Err(err) => warn!(error = %err, "reaper task join failed"),
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_fs_watcher_consumer(
+    mut fs_rx: mpsc::Receiver<FsChangeEvent>,
+    store: Arc<Mutex<SemaStore>>,
+    pending_warnings: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut recent_dedup: HashMap<(String, String), Instant> = HashMap::new();
+        loop {
+            tokio::select! {
+                maybe_ev = fs_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+
+                    // Rate-limit identical (workspace, path) notifications within 3s.
+                    let key = (ev.workspace_root.clone(), ev.rel_path.clone());
+                    let now_inst = Instant::now();
+                    if recent_dedup.get(&key).is_some_and(|prev| now_inst.duration_since(*prev) < Duration::from_secs(3)) {
+                        continue;
+                    }
+                    recent_dedup.insert(key, now_inst);
+                    if recent_dedup.len() > 1024 {
+                        recent_dedup.retain(|_, t| now_inst.duration_since(*t) < Duration::from_secs(10));
+                    }
+
+                    let store_c = Arc::clone(&store);
+                    let ws_root = ev.workspace_root;
+                    let rel_path = ev.rel_path;
+                    let res = tokio::task::spawn_blocking(move || {
+                        let Ok(mut guard) = store_c.lock() else {
+                            return Ok(Vec::new());
+                        };
+                        guard.record_external_conflict_if_leased(&ws_root, &rel_path, now_unix_secs())
+                    })
+                    .await;
+
+                    if let Ok(Ok(warnings)) = res
+                        && !warnings.is_empty()
+                        && let Ok(mut map) = pending_warnings.lock()
+                    {
+                        for (agent_id, banner) in warnings {
+                            warn!(agent_id = %agent_id, warning = %banner, "external edit conflict detected");
+                            let list = map.entry(agent_id).or_default();
+                            if !list.contains(&banner) {
+                                list.push(banner);
+                            }
+                        }
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
 async fn handle_connection(
     stream: UnixStream,
-    store: Arc<Mutex<SemaStore>>,
-    started_at: Instant,
-    default_ttl: u64,
+    state: DaemonState,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
@@ -281,7 +494,7 @@ async fn handle_connection(
         }
 
         let response = match serde_json::from_str::<IpcRequest>(line) {
-            Ok(req) => dispatch_request(req, &store, started_at, default_ttl, &shutdown_tx).await,
+            Ok(req) => dispatch_request(req, &state, &shutdown_tx).await,
             Err(err) => IpcResponse::Err {
                 code: "PROTOCOL_ERROR".to_string(),
                 message: format!("invalid IPC request JSON: {err}"),
@@ -331,52 +544,151 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 
 async fn dispatch_request(
     req: IpcRequest,
-    store: &Arc<Mutex<SemaStore>>,
-    started_at: Instant,
-    default_ttl: u64,
+    state: &DaemonState,
     shutdown_tx: &watch::Sender<bool>,
 ) -> IpcResponse {
     match req {
-        IpcRequest::Ping => IpcResponse::Ok {
-            payload: IpcPayload::Pong {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                pid: std::process::id(),
-                uptime_secs: started_at.elapsed().as_secs(),
-            },
-        },
+        IpcRequest::Ping => IpcResponse::ok(IpcPayload::Pong {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            uptime_secs: state.started_at.elapsed().as_secs(),
+        }),
         IpcRequest::Shutdown => {
             let _ = shutdown_tx.send(true);
-            IpcResponse::Ok {
-                payload: IpcPayload::Ack,
-            }
+            IpcResponse::ok(IpcPayload::Ack)
         }
-        other => {
-            let store_clone = Arc::clone(store);
+        IpcRequest::SystemResources => {
+            IpcResponse::ok(IpcPayload::SystemResources(state.job_queue.snapshot()))
+        }
+        IpcRequest::AcquireJobSlot(params) => handle_acquire_job_slot(params, state).await,
+        IpcRequest::ReleaseJobSlot(params) => {
+            state.job_queue.release(&params.job_id);
+            let store_clone = Arc::clone(&state.store);
             let res = tokio::task::spawn_blocking(move || {
-                execute_store_request(other, &store_clone, default_ttl)
+                let mut guard = store_clone
+                    .lock()
+                    .map_err(|_| SemaError::Storage("store mutex poisoned".to_string()))?;
+                let released = guard.finish_heavy_job(
+                    &params.job_id,
+                    params.exit_code,
+                    params.cancelled,
+                    now_unix_secs(),
+                )?;
+                Ok::<_, SemaError>(IpcPayload::ReleaseJobSlot(ReleaseJobSlotResult {
+                    released,
+                    exit_code: params.exit_code,
+                }))
             })
             .await;
-            match res {
-                Ok(Ok(payload)) => IpcResponse::Ok { payload },
-                Ok(Err(err)) => IpcResponse::Err {
-                    code: err.code().to_string(),
-                    message: err.to_string(),
-                },
-                Err(err) => IpcResponse::Err {
-                    code: "INTERNAL_ERROR".to_string(),
-                    message: format!("store task panicked or cancelled: {err}"),
-                },
+            flatten_blocking_result(res)
+        }
+        other => {
+            // Ensure filesystem watcher covers referenced workspace.
+            match &other {
+                IpcRequest::RegisterAgent(p) => state.ensure_watching(&p.workspace_path),
+                IpcRequest::WorkspaceStatus(p) => state.ensure_watching(&p.workspace_path),
+                IpcRequest::ClaimFiles(p) => state.ensure_watching(&p.workspace_path),
+                _ => {}
             }
+
+            let state_clone = state.clone();
+            let res =
+                tokio::task::spawn_blocking(move || execute_store_request(other, &state_clone))
+                    .await;
+            flatten_blocking_result(res)
         }
     }
 }
 
-fn execute_store_request(
-    req: IpcRequest,
-    store: &Arc<Mutex<SemaStore>>,
-    default_ttl: u64,
-) -> Result<IpcPayload> {
-    let mut guard = store
+async fn handle_acquire_job_slot(params: AcquireJobSlotParams, state: &DaemonState) -> IpcResponse {
+    state.ensure_watching(&params.workspace_path);
+    let provisional_token = format!("pending_{}", Uuid::now_v7());
+    let timeout = Duration::from_secs(params.wait_timeout_secs.clamp(1, 3600));
+
+    match state
+        .job_queue
+        .acquire(provisional_token.clone(), params.wait, timeout)
+        .await
+    {
+        AcquireOutcome::Granted { resources, .. } => {
+            let store_clone = Arc::clone(&state.store);
+            let queue_clone = state.job_queue.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let mut guard = store_clone
+                    .lock()
+                    .map_err(|_| SemaError::Storage("store mutex poisoned".to_string()))?;
+                guard.record_heavy_job_running(&params, now_unix_secs())
+            })
+            .await;
+
+            match res {
+                Ok(Ok(job_id)) => {
+                    queue_clone.rebind_token(&provisional_token, job_id.clone());
+                    IpcResponse::ok(IpcPayload::AcquireJobSlot(AcquireJobSlotResult::Granted {
+                        granted: true,
+                        job_id,
+                        cpu_percent: resources.cpu_percent,
+                        ram_free_mb: resources.ram_free_mb,
+                    }))
+                }
+                Ok(Err(err)) => {
+                    queue_clone.release(&provisional_token);
+                    IpcResponse::Err {
+                        code: err.code().to_string(),
+                        message: err.to_string(),
+                    }
+                }
+                Err(err) => {
+                    queue_clone.release(&provisional_token);
+                    IpcResponse::Err {
+                        code: "INTERNAL_ERROR".to_string(),
+                        message: format!("store task failed: {err}"),
+                    }
+                }
+            }
+        }
+        AcquireOutcome::Denied { reason, resources } => {
+            let store_clone = Arc::clone(&state.store);
+            let blocking_jobs = tokio::task::spawn_blocking(move || {
+                store_clone
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.list_running_heavy_jobs(now_unix_secs()).ok())
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+
+            IpcResponse::ok(IpcPayload::AcquireJobSlot(AcquireJobSlotResult::Denied {
+                granted: false,
+                reason: reason.as_str().to_string(),
+                blocking_jobs,
+                resources,
+                advice: reason.advice().to_string(),
+            }))
+        }
+    }
+}
+
+fn flatten_blocking_result(
+    res: std::result::Result<Result<IpcPayload>, tokio::task::JoinError>,
+) -> IpcResponse {
+    match res {
+        Ok(Ok(payload)) => IpcResponse::ok(payload),
+        Ok(Err(err)) => IpcResponse::Err {
+            code: err.code().to_string(),
+            message: err.to_string(),
+        },
+        Err(err) => IpcResponse::Err {
+            code: "INTERNAL_ERROR".to_string(),
+            message: format!("store task panicked or cancelled: {err}"),
+        },
+    }
+}
+
+fn execute_store_request(req: IpcRequest, state: &DaemonState) -> Result<IpcPayload> {
+    let mut guard = state
+        .store
         .lock()
         .map_err(|_| SemaError::Storage("store mutex poisoned".to_string()))?;
 
@@ -384,9 +696,12 @@ fn execute_store_request(
         IpcRequest::RegisterAgent(params) => {
             Ok(IpcPayload::RegisterAgent(guard.register_agent(&params)?))
         }
-        IpcRequest::WorkspaceStatus(params) => Ok(IpcPayload::WorkspaceStatus(
-            guard.workspace_status(&params)?,
-        )),
+        IpcRequest::WorkspaceStatus(params) => {
+            let mut status = guard.workspace_status(&params)?;
+            status.resources = state.job_queue.snapshot();
+            status.warnings = state.drain_warnings_for(params.agent_id.as_deref());
+            Ok(IpcPayload::WorkspaceStatus(status))
+        }
         IpcRequest::ClaimFiles(params) => Ok(IpcPayload::ClaimFiles(guard.claim_files(&params)?)),
         IpcRequest::ReleaseFiles(params) => {
             Ok(IpcPayload::ReleaseFiles(guard.release_files(&params)?))
@@ -396,15 +711,25 @@ fn execute_store_request(
         IpcRequest::UnlockLease(params) => {
             Ok(IpcPayload::UnlockLease(guard.unlock_lease(&params)?))
         }
+        IpcRequest::RegisterService(params) => Ok(IpcPayload::RegisterService(
+            guard.register_service(&params, now_unix_secs())?,
+        )),
+        IpcRequest::StopService(params) => Ok(IpcPayload::StopService(
+            guard.stop_service(&params, now_unix_secs())?,
+        )),
         IpcRequest::Heartbeat { agent_id } => {
-            guard.heartbeat(&agent_id, default_ttl)?;
+            guard.heartbeat(&agent_id, state.default_ttl_secs)?;
             Ok(IpcPayload::Ack)
         }
         IpcRequest::DisconnectAgent { agent_id } => {
             guard.disconnect_agent(&agent_id)?;
             Ok(IpcPayload::Ack)
         }
-        IpcRequest::Ping | IpcRequest::Shutdown => Ok(IpcPayload::Ack),
+        IpcRequest::Ping
+        | IpcRequest::Shutdown
+        | IpcRequest::SystemResources
+        | IpcRequest::AcquireJobSlot(_)
+        | IpcRequest::ReleaseJobSlot(_) => Ok(IpcPayload::Ack),
     }
 }
 

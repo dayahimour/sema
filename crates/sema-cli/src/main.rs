@@ -2,15 +2,18 @@
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use sema_core::ipc::{
-    IpcPayload, IpcRequest, ListLeasesParams, UnlockLeaseParams, WorkspaceStatusParams,
+    AcquireJobSlotParams, AcquireJobSlotResult, IpcPayload, IpcRequest, ListLeasesParams,
+    ReleaseJobSlotParams, UnlockLeaseParams, WorkspaceStatusParams,
 };
 use sema_core::paths::canonicalize_workspace_root;
-use sema_core::{RuntimePaths, SemaConfig};
+use sema_core::{JobCategory, RuntimePaths, SemaConfig};
 use sema_daemon::{DaemonClient, DaemonServer};
+use sema_guard::run_in_process_group;
 use sema_mcp::McpServer;
 use tracing_subscriber::EnvFilter;
 
@@ -33,11 +36,14 @@ enum Commands {
     /// Run the Model Context Protocol (MCP) stdio bridge server for an AI agent.
     Mcp(McpArgs),
 
-    /// Show live workspace agents, active file leases, resources, and recent activity.
+    /// Show live workspace agents, active file leases, CPU/RAM resources, jobs, and activity.
     Status(StatusArgs),
 
     /// Inspect or manually force-unlock active file leases.
     Lease(LeaseArgs),
+
+    /// Execute a heavy build/test command through the Sema resource guard and FIFO semaphore.
+    Run(RunArgs),
 }
 
 #[derive(Debug, Args)]
@@ -112,7 +118,7 @@ enum LeaseAction {
         #[arg(long)]
         path: Option<String>,
 
-        /// Unlock every active lease in the workspace (or globally with --global).
+        /// Unlock every active lease in the workspace.
         #[arg(long)]
         all: bool,
 
@@ -122,16 +128,81 @@ enum LeaseAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliJobCategory {
+    Build,
+    Test,
+    Docker,
+    Custom,
+}
+
+impl From<CliJobCategory> for JobCategory {
+    fn from(value: CliJobCategory) -> Self {
+        match value {
+            CliJobCategory::Build => Self::Build,
+            CliJobCategory::Test => Self::Test,
+            CliJobCategory::Docker => Self::Docker,
+            CliJobCategory::Custom => Self::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Category of the guarded job.
+    #[arg(long, value_enum, default_value_t = CliJobCategory::Build)]
+    category: CliJobCategory,
+
+    /// Maximum seconds to wait in the FIFO queue before giving up.
+    #[arg(long, default_value_t = 300)]
+    timeout: u64,
+
+    /// Fail immediately instead of waiting if a heavy slot is busy or CPU/RAM is overloaded.
+    #[arg(long)]
+    no_wait: bool,
+
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Command and arguments to execute (pass after `--`).
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let paths = RuntimePaths::resolve().context("failed to resolve Sema runtime paths")?;
 
     match cli.command {
-        Commands::Daemon(args) => handle_daemon(args, paths).await,
-        Commands::Mcp(args) => handle_mcp(args, paths).await,
-        Commands::Status(args) => handle_status(args, paths).await,
-        Commands::Lease(args) => handle_lease(args, paths).await,
+        Commands::Daemon(args) => {
+            handle_daemon(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Mcp(args) => {
+            handle_mcp(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Status(args) => {
+            handle_status(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Lease(args) => {
+            handle_lease(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Run(args) => handle_run(args, paths).await,
     }
 }
 
@@ -211,7 +282,6 @@ async fn handle_daemon(args: DaemonArgs, paths: RuntimePaths) -> Result<()> {
         return Ok(());
     }
 
-    // Default: ensure background daemon is running.
     if let Ok(IpcPayload::Pong { pid, .. }) = client.ping().await {
         println!(
             "sema-daemon already running (pid={pid}, socket={})",
@@ -252,6 +322,79 @@ async fn handle_mcp(args: McpArgs, paths: RuntimePaths) -> Result<()> {
         .context("MCP stdio server terminated with error")
 }
 
+async fn handle_run(args: RunArgs, paths: RuntimePaths) -> Result<ExitCode> {
+    let cwd = std::env::current_dir().context("failed to determine current directory")?;
+    let ws_dir = args.workspace.unwrap_or_else(|| cwd.clone());
+    let canonical = canonicalize_workspace_root(&ws_dir)?;
+    let cmd_display = args.command.join(" ");
+    let client = DaemonClient::new(paths);
+
+    let payload = client
+        .send_or_autostart(&IpcRequest::AcquireJobSlot(AcquireJobSlotParams {
+            agent_id: None,
+            workspace_path: canonical.to_string_lossy().to_string(),
+            command: cmd_display.clone(),
+            category: args.category.into(),
+            wait: !args.no_wait,
+            wait_timeout_secs: args.timeout,
+            pid: Some(std::process::id()),
+            pgid: Some(std::process::id()),
+        }))
+        .await
+        .context("failed to request heavy job slot from sema-daemon")?;
+
+    let IpcPayload::AcquireJobSlot(result) = payload else {
+        bail!("unexpected response payload from daemon");
+    };
+
+    let job_id = match result {
+        AcquireJobSlotResult::Granted { job_id, .. } => job_id,
+        AcquireJobSlotResult::Denied {
+            reason,
+            blocking_jobs,
+            resources,
+            advice,
+            ..
+        } => {
+            eprintln!(
+                "[sema] DEFERRED ({reason}): CPU {:.1}%, RAM free {} MiB, slots {}/{}",
+                resources.cpu_percent,
+                resources.ram_free_mb,
+                resources.heavy_slots_used,
+                resources.heavy_slots_max
+            );
+            for job in blocking_jobs {
+                eprintln!(
+                    "  blocking: {} running `{}` ({}s)",
+                    job.owner, job.command, job.running_secs
+                );
+            }
+            eprintln!("  advice: {advice}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+
+    let run_result = run_in_process_group(&args.command, &cwd).await;
+
+    let (exit_code, cancelled) = match &run_result {
+        Ok((code, cancelled)) => (Some(*code), *cancelled),
+        Err(_) => (Some(1), false),
+    };
+
+    // Always release the heavy job slot even if spawning or execution failed.
+    let _ = client
+        .send(&IpcRequest::ReleaseJobSlot(ReleaseJobSlotParams {
+            job_id,
+            exit_code,
+            cancelled,
+        }))
+        .await;
+
+    let (code, _) = run_result.with_context(|| format!("failed to execute `{cmd_display}`"))?;
+    let clamped = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
+    Ok(ExitCode::from(clamped))
+}
+
 async fn handle_status(args: StatusArgs, paths: RuntimePaths) -> Result<()> {
     let ws_dir = match args.workspace {
         Some(p) => p,
@@ -283,13 +426,41 @@ async fn handle_status(args: StatusArgs, paths: RuntimePaths) -> Result<()> {
         status.workspace_root, status.workspace_id
     );
     println!(
-        "Resources: heavy slots {}/{} (can_run={})",
+        "Resources: CPU {:.1}% | RAM {} MiB used / {} MiB free | Swap {}/{} MiB | Load {:.2} | Slots {}/{} (can_run={})",
+        status.resources.cpu_percent,
+        status.resources.ram_used_mb,
+        status.resources.ram_free_mb,
+        status.resources.swap_used_mb,
+        status.resources.swap_total_mb,
+        status.resources.load_avg_1m,
         status.resources.heavy_slots_used,
         status.resources.heavy_slots_max,
         status.resources.can_run_heavy_job
     );
-    println!();
 
+    if !status.warnings.is_empty() {
+        println!();
+        println!("Warnings ({}):", status.warnings.len());
+        for w in &status.warnings {
+            println!("  ! {w}");
+        }
+    }
+
+    if !status.resources.untracked_heavy_processes.is_empty() {
+        println!();
+        println!(
+            "Untracked Heavy Processes ({}):",
+            status.resources.untracked_heavy_processes.len()
+        );
+        for proc in &status.resources.untracked_heavy_processes {
+            println!(
+                "  - pid={} {} | CPU {:.1}% | RAM {} MiB | {}",
+                proc.pid, proc.name, proc.cpu_percent, proc.memory_mb, proc.command
+            );
+        }
+    }
+
+    println!();
     println!("Active Agents ({}):", status.agents.len());
     if status.agents.is_empty() {
         println!("  (none)");
@@ -307,8 +478,8 @@ async fn handle_status(args: StatusArgs, paths: RuntimePaths) -> Result<()> {
             );
         }
     }
-    println!();
 
+    println!();
     println!("Active Leases ({}):", status.active_leases.len());
     if status.active_leases.is_empty() {
         println!("  (none)");
@@ -322,6 +493,28 @@ async fn handle_status(args: StatusArgs, paths: RuntimePaths) -> Result<()> {
                 lease.owner,
                 lease.expires_in_secs,
                 lease.intent
+            );
+        }
+    }
+
+    if !status.running_jobs.is_empty() {
+        println!();
+        println!("Running Heavy Jobs ({}):", status.running_jobs.len());
+        for job in &status.running_jobs {
+            println!(
+                "  - {} | {:<16} | [{}] {}s | {}",
+                job.id, job.owner, job.category, job.running_secs, job.command
+            );
+        }
+    }
+
+    if !status.active_services.is_empty() {
+        println!();
+        println!("Active Services ({}):", status.active_services.len());
+        for svc in &status.active_services {
+            println!(
+                "  - {} | {:<16} | ports {:?} | {}",
+                svc.id, svc.owner, svc.ports, svc.command
             );
         }
     }

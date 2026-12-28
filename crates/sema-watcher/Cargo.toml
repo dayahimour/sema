@@ -7,6 +7,14 @@ repository.workspace = true
 description = "Filesystem watcher for rogue edit and external conflict detection in Sema"
 
 [dependencies]
+notify.workspace = true
+notify-debouncer-mini.workspace = true
+sema-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

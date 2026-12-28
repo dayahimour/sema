@@ -209,6 +209,111 @@ pub fn tools_list_value() -> Value {
                     },
                     "required": ["summary"]
                 }
+            },
+            {
+                "name": "acquire_job_slot",
+                "description": "Acquires a guarded heavy-job execution slot before running CPU/RAM-intensive commands (cargo build/test, npm build, pytest, docker build). Queues fairly in FIFO order or returns a structured BUSY/pressure response.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "The heavy command about to be executed."
+                        },
+                        "category": {
+                            "type": "string",
+                            "enum": ["build", "test", "docker", "custom"],
+                            "default": "build",
+                            "description": "Category of the heavy job."
+                        },
+                        "wait": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "If true, wait in the FIFO queue until a slot opens (up to wait_timeout_secs). If false, return immediately if busy."
+                        },
+                        "wait_timeout_secs": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 3600,
+                            "default": 120,
+                            "description": "Maximum seconds to wait in queue when wait=true."
+                        },
+                        "workspace_path": {
+                            "type": "string",
+                            "description": "Optional workspace path override."
+                        }
+                    },
+                    "required": ["command"]
+                }
+            },
+            {
+                "name": "release_job_slot",
+                "description": "Releases a previously acquired heavy-job execution slot once the build/test completes or fails.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": {
+                            "type": "string",
+                            "description": "Job ID returned by acquire_job_slot."
+                        },
+                        "exit_code": {
+                            "type": ["integer", "null"],
+                            "description": "Exit status code of the finished command."
+                        },
+                        "cancelled": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Set true if the command was aborted/cancelled."
+                        }
+                    },
+                    "required": ["job_id"]
+                }
+            },
+            {
+                "name": "register_service",
+                "description": "Registers a long-running background service (e.g. dev server, watcher) and its bound localhost ports so peer agents reuse it instead of colliding on EADDRINUSE.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "Command running the service (e.g. 'npm run dev')."
+                        },
+                        "ports": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                            "default": [],
+                            "description": "Localhost ports served by this service."
+                        },
+                        "pid": {
+                            "type": ["integer", "null"],
+                            "description": "Optional OS PID of the service process for liveness tracking."
+                        },
+                        "note": {
+                            "type": ["string", "null"],
+                            "description": "Short human-readable description of the service."
+                        },
+                        "workspace_path": {
+                            "type": "string",
+                            "description": "Optional workspace path override."
+                        }
+                    },
+                    "required": ["command"]
+                }
+            },
+            {
+                "name": "stop_service",
+                "description": "Marks a previously registered background service as stopped and frees its recorded ports.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "service_id": {
+                            "type": "string",
+                            "description": "Service ID returned by register_service."
+                        }
+                    },
+                    "required": ["service_id"]
+                }
             }
         ]
     })
@@ -229,6 +334,12 @@ pub fn resources_list_value() -> Value {
                 "uri": "sema://workspace/activity",
                 "name": "Workspace Activity Feed",
                 "description": "Last 50 coordination events across all agents in this workspace.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "sema://system/resources",
+                "name": "System Resources",
+                "description": "Real-time CPU, RAM, swap, load average, active heavy slots, and untracked heavy processes.",
                 "mimeType": "application/json"
             }
         ]
