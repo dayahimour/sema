@@ -54,6 +54,11 @@ pub struct InitOptions {
     pub clients: Vec<ClientKind>,
     pub install_hooks: bool,
     pub create_backups: bool,
+    /// When `false` (default for `sema init`), client-specific project files (`CLAUDE.md`,
+    /// `.mcp.json`, `.cursor/*`, `opencode.json`, `.windsurfrules`, `.claude/settings.json`)
+    /// are ONLY merged if they (or their parent client directory) already exist in the repo.
+    /// When `true` (`--scaffold-all` or explicit `--clients`), creates missing client files too.
+    pub scaffold_missing_client_files: bool,
 }
 
 impl Default for InitOptions {
@@ -68,6 +73,7 @@ impl Default for InitOptions {
             ],
             install_hooks: true,
             create_backups: true,
+            scaffold_missing_client_files: false,
         }
     }
 }
@@ -288,7 +294,7 @@ pub fn init_workspace_with_bin(
 ) -> Result<InitReport> {
     let mut report = InitReport::default();
 
-    // 1. Create `.sema/config.toml` if missing.
+    // 1. Create `.sema/config.toml` if missing, and exclude `.sema/handoffs/` in `.git/info/exclude`.
     let cfg_path = workspace_root.join(".sema").join("config.toml");
     if cfg_path.exists() {
         report.unchanged.push(cfg_path);
@@ -299,6 +305,7 @@ pub fn init_workspace_with_bin(
         std::fs::write(&cfg_path, default_config_toml())?;
         report.created.push(cfg_path);
     }
+    ensure_git_info_exclude(workspace_root);
 
     // 2. Always maintain `AGENTS.md` (universal standard across Antigravity, Codex, OpenCode, etc.).
     upsert_marked_file(
@@ -309,29 +316,44 @@ pub fn init_workspace_with_bin(
         &mut report,
     )?;
 
-    // 3. Client-specific rules, MCP configs, and hooks.
+    // 3. Client-specific project files:
+    //    By default (`scaffold_missing_client_files == false`), ONLY touch files that already exist
+    //    in the project (or whose client directory like `.cursor/` / `.claude/` already exists),
+    //    avoiding cluttering `git status` when global MCP is already registered via `sema setup`.
+    let scaffold = opts.scaffold_missing_client_files;
     for &client in &opts.clients {
         match client {
             ClientKind::ClaudeCode => {
-                upsert_marked_file(
-                    &workspace_root.join("CLAUDE.md"),
-                    &managed_rule_snippet(),
-                    None,
-                    opts.create_backups,
-                    &mut report,
-                )?;
-                merge_mcp_json_with_bin(
-                    &workspace_root.join(".mcp.json"),
-                    "mcpServers",
-                    sema_cmd,
-                    "claude-code",
-                    false,
-                    opts.create_backups,
-                    &mut report,
-                )?;
-                if opts.install_hooks {
+                let claude_md = workspace_root.join("CLAUDE.md");
+                if scaffold || claude_md.exists() {
+                    upsert_marked_file(
+                        &claude_md,
+                        &managed_rule_snippet(),
+                        None,
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                }
+                let mcp_json = workspace_root.join(".mcp.json");
+                if scaffold || mcp_json.exists() {
+                    merge_mcp_json_with_bin(
+                        &mcp_json,
+                        "mcpServers",
+                        sema_cmd,
+                        "claude-code",
+                        false,
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                }
+                let claude_settings = workspace_root.join(".claude").join("settings.json");
+                if opts.install_hooks
+                    && (scaffold
+                        || claude_settings.exists()
+                        || workspace_root.join(".claude").exists())
+                {
                     merge_claude_hooks_with_bin(
-                        &workspace_root.join(".claude").join("settings.json"),
+                        &claude_settings,
                         sema_cmd,
                         opts.create_backups,
                         &mut report,
@@ -339,48 +361,61 @@ pub fn init_workspace_with_bin(
                 }
             }
             ClientKind::Cursor => {
-                let header = "---\ndescription: Sema multi-agent coordination rules\nalwaysApply: true\n---\n\n";
-                upsert_marked_file(
-                    &workspace_root
-                        .join(".cursor")
-                        .join("rules")
-                        .join("sema.mdc"),
-                    &managed_rule_snippet(),
-                    Some(header),
-                    opts.create_backups,
-                    &mut report,
-                )?;
-                merge_mcp_json_with_bin(
-                    &workspace_root.join(".cursor").join("mcp.json"),
-                    "mcpServers",
-                    sema_cmd,
-                    "cursor",
-                    false,
-                    opts.create_backups,
-                    &mut report,
-                )?;
+                let cursor_dir = workspace_root.join(".cursor");
+                let cursor_rule = cursor_dir.join("rules").join("sema.mdc");
+                if scaffold || cursor_dir.exists() || cursor_rule.exists() {
+                    let header = "---\ndescription: Sema multi-agent coordination rules\nalwaysApply: true\n---\n\n";
+                    upsert_marked_file(
+                        &cursor_rule,
+                        &managed_rule_snippet(),
+                        Some(header),
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                }
+                let cursor_mcp = cursor_dir.join("mcp.json");
+                if scaffold || cursor_mcp.exists() {
+                    merge_mcp_json_with_bin(
+                        &cursor_mcp,
+                        "mcpServers",
+                        sema_cmd,
+                        "cursor",
+                        false,
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                }
             }
             ClientKind::OpenCode => {
-                merge_opencode_json_with_bin(
-                    &workspace_root.join("opencode.json"),
-                    sema_cmd,
-                    opts.create_backups,
-                    &mut report,
-                )?;
+                let opencode_json = workspace_root.join("opencode.json");
+                if scaffold || opencode_json.exists() {
+                    merge_opencode_json_with_bin(
+                        &opencode_json,
+                        sema_cmd,
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                }
             }
             ClientKind::Windsurf => {
-                upsert_marked_file(
-                    &workspace_root.join(".windsurfrules"),
-                    &managed_rule_snippet(),
-                    None,
-                    opts.create_backups,
-                    &mut report,
-                )?;
+                let windsurf_rules = workspace_root.join(".windsurfrules");
+                if scaffold || windsurf_rules.exists() {
+                    upsert_marked_file(
+                        &windsurf_rules,
+                        &managed_rule_snippet(),
+                        None,
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                }
             }
             ClientKind::Antigravity | ClientKind::Codex => {
-                if !opts.clients.contains(&ClientKind::ClaudeCode) {
+                let mcp_json = workspace_root.join(".mcp.json");
+                if !opts.clients.contains(&ClientKind::ClaudeCode)
+                    && (scaffold || mcp_json.exists())
+                {
                     merge_mcp_json_with_bin(
-                        &workspace_root.join(".mcp.json"),
+                        &mcp_json,
                         "mcpServers",
                         sema_cmd,
                         client.as_str(),
@@ -394,6 +429,27 @@ pub fn init_workspace_with_bin(
     }
 
     Ok(report)
+}
+
+/// Best-effort local Git exclusion of `.sema/handoffs/` in `.git/info/exclude`
+/// (keeps `.gitignore` untouched while preventing runtime handoffs from dirtying `git status`).
+fn ensure_git_info_exclude(workspace_root: &Path) {
+    let exclude_path = workspace_root.join(".git").join("info").join("exclude");
+    if !exclude_path.exists() {
+        return;
+    }
+    let Ok(existing) = std::fs::read_to_string(&exclude_path) else {
+        return;
+    };
+    if existing.lines().any(|l| l.trim() == ".sema/handoffs/") {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("# Sema runtime handoffs\n.sema/handoffs/\n");
+    let _ = std::fs::write(&exclude_path, updated);
 }
 
 /// Inserts or replaces the `<!-- sema:start --> ... <!-- sema:end -->` block idempotently.
@@ -835,6 +891,7 @@ mod tests {
             ],
             install_hooks: true,
             create_backups: true,
+            scaffold_missing_client_files: true,
         };
 
         let r1 = init_workspace(root, &opts)?;
@@ -883,6 +940,7 @@ mod tests {
             clients: ClientKind::all(),
             install_hooks: true,
             create_backups: true,
+            scaffold_missing_client_files: false,
         };
 
         let r1 = init_global_clients(home, sema_bin, &opts)?;
@@ -919,6 +977,40 @@ mod tests {
         let r2 = init_global_clients(home, sema_bin, &opts)?;
         assert!(r2.created.is_empty());
         assert!(r2.updated.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn default_init_is_non_invasive_and_only_touches_existing_client_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        // Repo only has CLAUDE.md (no .cursor, no opencode.json, no .windsurfrules, no .mcp.json).
+        std::fs::write(root.join("CLAUDE.md"), "# Existing Claude rules\n")?;
+
+        let opts = InitOptions {
+            clients: ClientKind::all(),
+            install_hooks: true,
+            create_backups: true,
+            scaffold_missing_client_files: false,
+        };
+
+        let report = init_workspace(root, &opts)?;
+        // Should create ONLY `.sema/config.toml` and `AGENTS.md`, and update ONLY `CLAUDE.md`.
+        assert_eq!(report.created.len(), 2);
+        assert_eq!(report.updated.len(), 1);
+        assert!(root.join(".sema/config.toml").exists());
+        assert!(root.join("AGENTS.md").exists());
+        assert!(
+            std::fs::read_to_string(root.join("CLAUDE.md"))?.contains("# Existing Claude rules")
+        );
+        assert!(std::fs::read_to_string(root.join("CLAUDE.md"))?.contains(MARKER_START));
+        // Must NOT pollute repo with unrequested client files!
+        assert!(!root.join(".mcp.json").exists());
+        assert!(!root.join(".claude/settings.json").exists());
+        assert!(!root.join(".cursor/mcp.json").exists());
+        assert!(!root.join("opencode.json").exists());
+        assert!(!root.join(".windsurfrules").exists());
         Ok(())
     }
 

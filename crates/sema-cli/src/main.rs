@@ -152,6 +152,11 @@ struct InitArgs {
     #[arg(long, value_enum, value_delimiter = ',')]
     clients: Vec<CliClient>,
 
+    /// Also create missing per-project client config files (`.mcp.json`, `CLAUDE.md`, `.cursor/*`, `opencode.json`, `.windsurfrules`).
+    /// By default, `sema init` stays clean and only creates `.sema/config.toml` + `AGENTS.md` while updating client files that already exist.
+    #[arg(long)]
+    scaffold_all: bool,
+
     /// Skip wiring pre/post-tool enforcement hooks in `.claude/settings.json`.
     #[arg(long)]
     no_hooks: bool,
@@ -615,6 +620,7 @@ async fn handle_setup(args: SetupArgs, paths: RuntimePaths) -> Result<()> {
         clients: clients.clone(),
         install_hooks: !args.no_hooks,
         create_backups: !args.no_backup,
+        scaffold_missing_client_files: false,
     };
 
     let client_names: Vec<&str> = clients.iter().map(|c| c.as_str()).collect();
@@ -665,11 +671,13 @@ async fn handle_setup(args: SetupArgs, paths: RuntimePaths) -> Result<()> {
 
 fn handle_init(args: InitArgs) -> Result<()> {
     let root = resolve_workspace_arg(args.workspace)?;
+    let explicit_clients = !args.clients.is_empty();
     let clients = resolve_clients(args.clients);
     let opts = InitOptions {
         clients: clients.clone(),
         install_hooks: !args.no_hooks,
         create_backups: !args.no_backup,
+        scaffold_missing_client_files: args.scaffold_all || explicit_clients,
     };
     let sema_bin = current_sema_bin();
     let bin_str = sema_bin.to_string_lossy().to_string();
