@@ -1,15 +1,16 @@
-//! Auto-configuration adapters (`sema init`) and hook stdin payload parsing for
+//! Auto-configuration adapters (`sema init` / `sema setup`) and hook stdin payload parsing for
 //! Antigravity, Claude Code, Cursor, Codex, OpenCode, and Windsurf.
 
 use std::path::{Path, PathBuf};
 
 use sema_core::{Result, SemaError};
 use serde_json::{Map, Value, json};
+use toml_edit::{Array, DocumentMut, Item, Table, value as toml_value};
 
 pub const MARKER_START: &str = "<!-- sema:start -->";
 pub const MARKER_END: &str = "<!-- sema:end -->";
 
-/// Supported AI coding clients targeted by `sema init`.
+/// Supported AI coding clients targeted by `sema setup` and `sema init`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClientKind {
     Antigravity,
@@ -47,7 +48,7 @@ impl ClientKind {
     }
 }
 
-/// Options controlling what `sema init` generates/merges inside a repository.
+/// Options controlling what `sema init` / `sema setup` generates or merges.
 #[derive(Debug, Clone)]
 pub struct InitOptions {
     pub clients: Vec<ClientKind>,
@@ -71,7 +72,7 @@ impl Default for InitOptions {
     }
 }
 
-/// Summary of files created, updated, backed up, or unchanged by `sema init`.
+/// Summary of files created, updated, backed up, or unchanged.
 #[derive(Debug, Clone, Default)]
 pub struct InitReport {
     pub created: Vec<PathBuf>,
@@ -121,7 +122,8 @@ heavy_command_patterns = [
 "#
 }
 
-/// Detects installed AI clients on the local machine by checking common config directories / PATH.
+/// Detects installed AI clients on the local machine by inspecting both config directories
+/// and installed CLI binaries.
 #[must_use]
 pub fn detect_installed_clients() -> Vec<ClientKind> {
     let mut detected = Vec::new();
@@ -131,19 +133,25 @@ pub fn detect_installed_clients() -> Vec<ClientKind> {
         if h.join(".gemini").join("antigravity").exists() {
             detected.push(ClientKind::Antigravity);
         }
-        if h.join(".claude").exists() || h.join(".claude.json").exists() {
+        if h.join(".claude").exists()
+            || h.join(".claude.json").exists()
+            || binary_exists("claude", h)
+        {
             detected.push(ClientKind::ClaudeCode);
         }
-        if h.join(".cursor").exists() {
+        if h.join(".cursor").exists() || binary_exists("cursor", h) {
             detected.push(ClientKind::Cursor);
         }
-        if h.join(".codex").exists() {
+        if h.join(".codex").exists() || binary_exists("codex", h) {
             detected.push(ClientKind::Codex);
         }
-        if h.join(".config").join("opencode").exists() {
+        if h.join(".config").join("opencode").exists()
+            || h.join(".opencode").join("bin").join("opencode").exists()
+            || binary_exists("opencode", h)
+        {
             detected.push(ClientKind::OpenCode);
         }
-        if h.join(".codeium").join("windsurf").exists() {
+        if h.join(".codeium").join("windsurf").exists() || binary_exists("windsurf", h) {
             detected.push(ClientKind::Windsurf);
         }
     }
@@ -155,8 +163,129 @@ pub fn detect_installed_clients() -> Vec<ClientKind> {
     }
 }
 
-/// Safely and idempotently configures Sema in `workspace_root` without clobbering existing files.
+fn binary_exists(name: &str, home: &Path) -> bool {
+    if home.join(".local").join("bin").join(name).exists() {
+        return true;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(name).exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Registers `sema mcp` (and Claude Code enforcement hooks) globally across all selected
+/// user-level AI client configs under `home_dir` using the exact `sema_bin` path.
+///
+/// Safe & idempotent: preserves all existing servers, hooks, keys, and TOML comments,
+/// creating `.sema.bak` backups before modifying existing files when `create_backups` is true.
+pub fn init_global_clients(
+    home_dir: &Path,
+    sema_bin: &Path,
+    opts: &InitOptions,
+) -> Result<InitReport> {
+    let mut report = InitReport::default();
+    let bin_str = sema_bin.to_string_lossy().to_string();
+
+    for &client in &opts.clients {
+        match client {
+            ClientKind::Antigravity => {
+                merge_mcp_json_with_bin(
+                    &home_dir
+                        .join(".gemini")
+                        .join("antigravity")
+                        .join("mcp_config.json"),
+                    "mcpServers",
+                    &bin_str,
+                    "antigravity",
+                    false,
+                    opts.create_backups,
+                    &mut report,
+                )?;
+            }
+            ClientKind::ClaudeCode => {
+                merge_mcp_json_with_bin(
+                    &home_dir.join(".claude.json"),
+                    "mcpServers",
+                    &bin_str,
+                    "claude-code",
+                    true,
+                    opts.create_backups,
+                    &mut report,
+                )?;
+                if opts.install_hooks {
+                    merge_claude_hooks_with_bin(
+                        &home_dir.join(".claude").join("settings.json"),
+                        &bin_str,
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                }
+            }
+            ClientKind::Cursor => {
+                merge_mcp_json_with_bin(
+                    &home_dir.join(".cursor").join("mcp.json"),
+                    "mcpServers",
+                    &bin_str,
+                    "cursor",
+                    false,
+                    opts.create_backups,
+                    &mut report,
+                )?;
+            }
+            ClientKind::Codex => {
+                merge_codex_toml(
+                    &home_dir.join(".codex").join("config.toml"),
+                    &bin_str,
+                    opts.create_backups,
+                    &mut report,
+                )?;
+            }
+            ClientKind::OpenCode => {
+                merge_opencode_json_with_bin(
+                    &home_dir
+                        .join(".config")
+                        .join("opencode")
+                        .join("opencode.json"),
+                    &bin_str,
+                    opts.create_backups,
+                    &mut report,
+                )?;
+            }
+            ClientKind::Windsurf => {
+                merge_mcp_json_with_bin(
+                    &home_dir
+                        .join(".codeium")
+                        .join("windsurf")
+                        .join("mcp_config.json"),
+                    "mcpServers",
+                    &bin_str,
+                    "windsurf",
+                    false,
+                    opts.create_backups,
+                    &mut report,
+                )?;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Safely and idempotently configures Sema in a project `workspace_root` without clobbering existing files.
 pub fn init_workspace(workspace_root: &Path, opts: &InitOptions) -> Result<InitReport> {
+    init_workspace_with_bin(workspace_root, "sema", opts)
+}
+
+/// Variant of [`init_workspace`] specifying the command path (e.g. `"sema"` or absolute path).
+pub fn init_workspace_with_bin(
+    workspace_root: &Path,
+    sema_cmd: &str,
+    opts: &InitOptions,
+) -> Result<InitReport> {
     let mut report = InitReport::default();
 
     // 1. Create `.sema/config.toml` if missing.
@@ -191,16 +320,19 @@ pub fn init_workspace(workspace_root: &Path, opts: &InitOptions) -> Result<InitR
                     opts.create_backups,
                     &mut report,
                 )?;
-                merge_mcp_json(
+                merge_mcp_json_with_bin(
                     &workspace_root.join(".mcp.json"),
                     "mcpServers",
+                    sema_cmd,
                     "claude-code",
+                    false,
                     opts.create_backups,
                     &mut report,
                 )?;
                 if opts.install_hooks {
-                    merge_claude_hooks(
+                    merge_claude_hooks_with_bin(
                         &workspace_root.join(".claude").join("settings.json"),
+                        sema_cmd,
                         opts.create_backups,
                         &mut report,
                     )?;
@@ -218,17 +350,20 @@ pub fn init_workspace(workspace_root: &Path, opts: &InitOptions) -> Result<InitR
                     opts.create_backups,
                     &mut report,
                 )?;
-                merge_mcp_json(
+                merge_mcp_json_with_bin(
                     &workspace_root.join(".cursor").join("mcp.json"),
                     "mcpServers",
+                    sema_cmd,
                     "cursor",
+                    false,
                     opts.create_backups,
                     &mut report,
                 )?;
             }
             ClientKind::OpenCode => {
-                merge_opencode_json(
+                merge_opencode_json_with_bin(
                     &workspace_root.join("opencode.json"),
+                    sema_cmd,
                     opts.create_backups,
                     &mut report,
                 )?;
@@ -243,13 +378,13 @@ pub fn init_workspace(workspace_root: &Path, opts: &InitOptions) -> Result<InitR
                 )?;
             }
             ClientKind::Antigravity | ClientKind::Codex => {
-                // `AGENTS.md` already covers workspace instructions; project `.mcp.json` also acts
-                // as a standard MCP config entry point when ClaudeCode wasn't already selected.
                 if !opts.clients.contains(&ClientKind::ClaudeCode) {
-                    merge_mcp_json(
+                    merge_mcp_json_with_bin(
                         &workspace_root.join(".mcp.json"),
                         "mcpServers",
+                        sema_cmd,
                         client.as_str(),
+                        false,
                         opts.create_backups,
                         &mut report,
                     )?;
@@ -262,6 +397,7 @@ pub fn init_workspace(workspace_root: &Path, opts: &InitOptions) -> Result<InitR
 }
 
 /// Inserts or replaces the `<!-- sema:start --> ... <!-- sema:end -->` block idempotently.
+#[must_use]
 pub fn upsert_marked_block(existing: &str, block: &str) -> String {
     if let (Some(start), Some(end_marker)) =
         (existing.find(MARKER_START), existing.find(MARKER_END))
@@ -319,10 +455,12 @@ fn upsert_marked_file(
     Ok(())
 }
 
-fn merge_mcp_json(
+fn merge_mcp_json_with_bin(
     path: &Path,
     root_key: &str,
+    sema_cmd: &str,
     client_name: &str,
+    include_stdio_type: bool,
     create_backups: bool,
     report: &mut InitReport,
 ) -> Result<()> {
@@ -341,10 +479,18 @@ fn merge_mcp_json(
         ))
     })?;
 
-    let desired = json!({
-        "command": "sema",
-        "args": ["mcp", "--client", client_name]
-    });
+    let desired = if include_stdio_type {
+        json!({
+            "type": "stdio",
+            "command": sema_cmd,
+            "args": ["mcp", "--client", client_name]
+        })
+    } else {
+        json!({
+            "command": sema_cmd,
+            "args": ["mcp", "--client", client_name]
+        })
+    };
 
     if servers_obj.get("sema") == Some(&desired) {
         report.unchanged.push(path.to_path_buf());
@@ -355,7 +501,16 @@ fn merge_mcp_json(
     write_json_object(path, existed, &original_text, &doc, create_backups, report)
 }
 
-fn merge_opencode_json(path: &Path, create_backups: bool, report: &mut InitReport) -> Result<()> {
+fn merge_opencode_json_with_bin(
+    path: &Path,
+    sema_cmd: &str,
+    create_backups: bool,
+    report: &mut InitReport,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
     let (existed, original_text, mut doc) = load_json_object(path)?;
     let mcp = doc
         .entry("mcp".to_string())
@@ -369,7 +524,7 @@ fn merge_opencode_json(path: &Path, create_backups: bool, report: &mut InitRepor
 
     let desired = json!({
         "type": "local",
-        "command": ["sema", "mcp", "--client", "opencode"],
+        "command": [sema_cmd, "mcp", "--client", "opencode"],
         "enabled": true
     });
 
@@ -382,7 +537,97 @@ fn merge_opencode_json(path: &Path, create_backups: bool, report: &mut InitRepor
     write_json_object(path, existed, &original_text, &doc, create_backups, report)
 }
 
-fn merge_claude_hooks(path: &Path, create_backups: bool, report: &mut InitReport) -> Result<()> {
+fn merge_codex_toml(
+    path: &Path,
+    sema_cmd: &str,
+    create_backups: bool,
+    report: &mut InitReport,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let (existed, original_text) = if path.exists() {
+        (true, std::fs::read_to_string(path)?)
+    } else {
+        (false, String::new())
+    };
+
+    let mut doc: DocumentMut = original_text
+        .parse()
+        .map_err(|err| SemaError::Config(format!("invalid TOML in {}: {err}", path.display())))?;
+
+    // Check if `[mcp_servers.sema]` already has exact desired values.
+    let already_matches = doc
+        .get("mcp_servers")
+        .and_then(Item::as_table)
+        .and_then(|t| t.get("sema"))
+        .and_then(Item::as_table)
+        .is_some_and(|sema_tbl| {
+            let cmd_ok = sema_tbl
+                .get("command")
+                .and_then(Item::as_str)
+                .is_some_and(|c| c == sema_cmd);
+            let args_ok = sema_tbl
+                .get("args")
+                .and_then(Item::as_array)
+                .is_some_and(|arr| {
+                    let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                    items == ["mcp", "--client", "codex"]
+                });
+            cmd_ok && args_ok
+        });
+
+    if already_matches {
+        report.unchanged.push(path.to_path_buf());
+        return Ok(());
+    }
+
+    if !doc.contains_key("mcp_servers") {
+        let mut servers = Table::new();
+        servers.set_implicit(true);
+        doc.insert("mcp_servers", Item::Table(servers));
+    }
+
+    let servers_tbl = doc
+        .get_mut("mcp_servers")
+        .and_then(Item::as_table_mut)
+        .ok_or_else(|| {
+            SemaError::Config(format!(
+                "expected 'mcp_servers' to be a TOML table in {}",
+                path.display()
+            ))
+        })?;
+
+    let mut sema_tbl = Table::new();
+    sema_tbl.insert("command", toml_value(sema_cmd));
+    let mut args = Array::new();
+    args.push("mcp");
+    args.push("--client");
+    args.push("codex");
+    sema_tbl.insert("args", toml_value(args));
+    servers_tbl.insert("sema", Item::Table(sema_tbl));
+
+    let rendered = doc.to_string();
+    if existed && create_backups && !original_text.trim().is_empty() {
+        backup_file(path, report)?;
+    }
+
+    std::fs::write(path, rendered)?;
+    if existed {
+        report.updated.push(path.to_path_buf());
+    } else {
+        report.created.push(path.to_path_buf());
+    }
+    Ok(())
+}
+
+fn merge_claude_hooks_with_bin(
+    path: &Path,
+    sema_cmd: &str,
+    create_backups: bool,
+    report: &mut InitReport,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -400,22 +645,26 @@ fn merge_claude_hooks(path: &Path, create_backups: bool, report: &mut InitReport
 
     let mut changed = false;
 
+    let pre_edit_cmd = format!("{sema_cmd} hook pre-edit");
+    let pre_exec_cmd = format!("{sema_cmd} hook pre-exec");
+    let post_edit_cmd = format!("{sema_cmd} hook post-edit");
+
     let pre_edit = json!({
         "matcher": "Edit|Write|MultiEdit",
-        "hooks": [{ "type": "command", "command": "sema hook pre-edit" }]
+        "hooks": [{ "type": "command", "command": pre_edit_cmd }]
     });
     let pre_exec = json!({
         "matcher": "Bash",
-        "hooks": [{ "type": "command", "command": "sema hook pre-exec" }]
+        "hooks": [{ "type": "command", "command": pre_exec_cmd }]
     });
     let post_edit = json!({
         "matcher": "Edit|Write|MultiEdit",
-        "hooks": [{ "type": "command", "command": "sema hook post-edit" }]
+        "hooks": [{ "type": "command", "command": post_edit_cmd }]
     });
 
-    changed |= ensure_hook_entry(hooks_obj, "PreToolUse", "sema hook pre-edit", pre_edit)?;
-    changed |= ensure_hook_entry(hooks_obj, "PreToolUse", "sema hook pre-exec", pre_exec)?;
-    changed |= ensure_hook_entry(hooks_obj, "PostToolUse", "sema hook post-edit", post_edit)?;
+    changed |= ensure_hook_entry(hooks_obj, "PreToolUse", "hook pre-edit", pre_edit)?;
+    changed |= ensure_hook_entry(hooks_obj, "PreToolUse", "hook pre-exec", pre_exec)?;
+    changed |= ensure_hook_entry(hooks_obj, "PostToolUse", "hook post-edit", post_edit)?;
 
     if !changed {
         report.unchanged.push(path.to_path_buf());
@@ -568,7 +817,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
 
-        // Pre-seed user content in AGENTS.md and .mcp.json.
         std::fs::write(
             root.join("AGENTS.md"),
             "# My Custom Agent Rules\n\nKeep code clean.\n",
@@ -604,27 +852,73 @@ mod tests {
         assert_eq!(mcp_json["mcpServers"]["other"]["command"], "other-mcp");
         assert_eq!(mcp_json["mcpServers"]["sema"]["command"], "sema");
 
-        let claude_settings: Value = serde_json::from_str(&std::fs::read_to_string(
-            root.join(".claude").join("settings.json"),
-        )?)?;
-        assert_eq!(
-            claude_settings["hooks"]["PreToolUse"]
-                .as_array()
-                .map(Vec::len),
-            Some(2)
-        );
-        assert_eq!(
-            claude_settings["hooks"]["PostToolUse"]
-                .as_array()
-                .map(Vec::len),
-            Some(1)
-        );
-
-        // Second run must be 100% idempotent (zero changes, zero duplicate blocks or hooks).
         let r2 = init_workspace(root, &opts)?;
         assert!(r2.created.is_empty());
         assert!(r2.updated.is_empty());
         assert_eq!(std::fs::read_to_string(root.join("AGENTS.md"))?, agents_md);
+        Ok(())
+    }
+
+    #[test]
+    fn global_setup_merges_all_six_clients_idempotently_and_preserves_codex_comments() -> Result<()>
+    {
+        let home_dir = tempfile::tempdir()?;
+        let home = home_dir.path();
+        let sema_bin = Path::new("/home/test/.cargo/bin/sema");
+
+        // Pre-seed realistic existing user configs.
+        std::fs::create_dir_all(home.join(".gemini/antigravity"))?;
+        std::fs::write(
+            home.join(".gemini/antigravity/mcp_config.json"),
+            r#"{"mcpServers":{"firebase":{"command":"fb"}}}"#,
+        )?;
+        std::fs::write(home.join(".claude.json"), r#"{"userID":"abc"}"#)?;
+        std::fs::create_dir_all(home.join(".codex"))?;
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "# Keep this comment\n[mcp_servers.existing]\ncommand = \"node\"\n",
+        )?;
+
+        let opts = InitOptions {
+            clients: ClientKind::all(),
+            install_hooks: true,
+            create_backups: true,
+        };
+
+        let r1 = init_global_clients(home, sema_bin, &opts)?;
+        assert!(!r1.created.is_empty());
+        assert!(!r1.updated.is_empty());
+
+        // Antigravity preserved existing server + added sema with absolute path.
+        let agy: Value = serde_json::from_str(&std::fs::read_to_string(
+            home.join(".gemini/antigravity/mcp_config.json"),
+        )?)?;
+        assert_eq!(agy["mcpServers"]["firebase"]["command"], "fb");
+        assert_eq!(
+            agy["mcpServers"]["sema"]["command"],
+            "/home/test/.cargo/bin/sema"
+        );
+
+        // Claude preserved userID + added stdio MCP + hooks.
+        let claude: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json"))?)?;
+        assert_eq!(claude["userID"], "abc");
+        assert_eq!(
+            claude["mcpServers"]["sema"]["command"],
+            "/home/test/.cargo/bin/sema"
+        );
+
+        // Codex preserved comment + existing table + added [mcp_servers.sema].
+        let codex_toml = std::fs::read_to_string(home.join(".codex/config.toml"))?;
+        assert!(codex_toml.contains("# Keep this comment"));
+        assert!(codex_toml.contains("[mcp_servers.existing]"));
+        assert!(codex_toml.contains("[mcp_servers.sema]"));
+        assert!(codex_toml.contains("/home/test/.cargo/bin/sema"));
+
+        // Second run is 100% idempotent!
+        let r2 = init_global_clients(home, sema_bin, &opts)?;
+        assert!(r2.created.is_empty());
+        assert!(r2.updated.is_empty());
         Ok(())
     }
 

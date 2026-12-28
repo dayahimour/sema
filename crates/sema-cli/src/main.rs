@@ -10,7 +10,8 @@ use std::process::{Command, ExitCode, Stdio};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sema_adapters::{
-    ClientKind, InitOptions, detect_installed_clients, init_workspace, parse_hook_stdin,
+    ClientKind, InitOptions, detect_installed_clients, init_global_clients,
+    init_workspace_with_bin, parse_hook_stdin,
 };
 use sema_core::ipc::{
     AcquireJobSlotParams, AcquireJobSlotResult, CheckEditHookParams, CheckExecHookParams,
@@ -44,6 +45,9 @@ enum Commands {
 
     /// Run the Model Context Protocol (MCP) stdio bridge server for an AI agent.
     Mcp(McpArgs),
+
+    /// One-command setup: registers Sema MCP globally across all installed AI tools, configures the current repo, and starts the daemon.
+    Setup(SetupArgs),
 
     /// Auto-configure project rules (AGENTS.md / CLAUDE.md / Cursor), MCP configs, and hooks.
     Init(InitArgs),
@@ -112,10 +116,37 @@ enum CliClient {
 }
 
 #[derive(Debug, Args)]
+struct SetupArgs {
+    /// Explicit clients to configure (defaults to auto-detected installed clients).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    clients: Vec<CliClient>,
+
+    /// Only configure global user-level MCP/hook files; skip per-project rules.
+    #[arg(long)]
+    global_only: bool,
+
+    /// Workspace directory override when also configuring project rules.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Skip wiring pre/post-tool enforcement hooks in Claude Code settings.
+    #[arg(long)]
+    no_hooks: bool,
+
+    /// Skip creating `.sema.bak` backup copies before modifying existing files.
+    #[arg(long)]
+    no_backup: bool,
+}
+
+#[derive(Debug, Args)]
 struct InitArgs {
     /// Workspace directory (defaults to current working directory).
     #[arg(long)]
     workspace: Option<PathBuf>,
+
+    /// Also register Sema globally in user-level configs for all installed AI tools.
+    #[arg(long)]
+    global: bool,
 
     /// Explicit clients to configure (defaults to auto-detected installed clients).
     #[arg(long, value_enum, value_delimiter = ',')]
@@ -461,6 +492,10 @@ async fn run() -> Result<ExitCode> {
             handle_mcp(args, paths).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Setup(args) => {
+            handle_setup(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Init(args) => {
             handle_init(args)?;
             Ok(ExitCode::SUCCESS)
@@ -526,14 +561,13 @@ fn resolve_workspace_arg(workspace: Option<PathBuf>) -> Result<PathBuf> {
     Ok(canonicalize_workspace_root(&dir)?)
 }
 
-fn handle_init(args: InitArgs) -> Result<()> {
-    let root = resolve_workspace_arg(args.workspace)?;
-    let clients = if args.clients.is_empty() {
+fn resolve_clients(cli_clients: Vec<CliClient>) -> Vec<ClientKind> {
+    if cli_clients.is_empty() {
         detect_installed_clients()
-    } else if args.clients.iter().any(|c| matches!(c, CliClient::All)) {
+    } else if cli_clients.iter().any(|c| matches!(c, CliClient::All)) {
         ClientKind::all()
     } else {
-        args.clients
+        cli_clients
             .into_iter()
             .filter_map(|c| match c {
                 CliClient::Antigravity => Some(ClientKind::Antigravity),
@@ -545,18 +579,18 @@ fn handle_init(args: InitArgs) -> Result<()> {
                 CliClient::All => None,
             })
             .collect()
-    };
+    }
+}
 
-    let opts = InitOptions {
-        clients: clients.clone(),
-        install_hooks: !args.no_hooks,
-        create_backups: !args.no_backup,
-    };
+fn current_sema_bin() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+        .unwrap_or_else(|| PathBuf::from("sema"))
+}
 
-    let report = init_workspace(&root, &opts).context("failed to initialize Sema in workspace")?;
-    let client_names: Vec<&str> = clients.iter().map(|c| c.as_str()).collect();
-    println!("Initialized Sema in {}", root.display());
-    println!("Clients configured: {}", client_names.join(", "));
+fn print_init_report(header: &str, report: &sema_adapters::InitReport) {
+    println!("{header}");
     for p in &report.created {
         println!("  + created   {}", p.display());
     }
@@ -569,6 +603,93 @@ fn handle_init(args: InitArgs) -> Result<()> {
     for p in &report.unchanged {
         println!("  = unchanged {}", p.display());
     }
+}
+
+async fn handle_setup(args: SetupArgs, paths: RuntimePaths) -> Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME environment variable is not set")?;
+    let sema_bin = current_sema_bin();
+    let clients = resolve_clients(args.clients);
+    let opts = InitOptions {
+        clients: clients.clone(),
+        install_hooks: !args.no_hooks,
+        create_backups: !args.no_backup,
+    };
+
+    let client_names: Vec<&str> = clients.iter().map(|c| c.as_str()).collect();
+    println!("Sema binary: {}", sema_bin.display());
+    println!("Detected/selected clients: {}", client_names.join(", "));
+    println!();
+
+    let global_report = init_global_clients(&home, &sema_bin, &opts)
+        .context("failed to configure global MCP client settings")?;
+    print_init_report("Global AI Tool Integrations:", &global_report);
+
+    if !args.global_only {
+        let should_init_project = args.workspace.is_some()
+            || std::env::current_dir()
+                .ok()
+                .and_then(|d| canonicalize_workspace_root(&d).ok())
+                .is_some_and(|root| root.join(".git").exists());
+
+        if should_init_project {
+            let root = resolve_workspace_arg(args.workspace)?;
+            let bin_str = sema_bin.to_string_lossy().to_string();
+            let ws_report = init_workspace_with_bin(&root, &bin_str, &opts)
+                .context("failed to initialize Sema in current repository")?;
+            println!();
+            print_init_report(
+                &format!("Project Workspace ({}):", root.display()),
+                &ws_report,
+            );
+        }
+    }
+
+    // Ensure background daemon is up and ready immediately.
+    let daemon = DaemonClient::new(paths.clone());
+    if daemon.ping().await.is_err() {
+        daemon
+            .spawn_daemon()
+            .await
+            .context("failed to start sema-daemon")?;
+    }
+    println!();
+    println!(
+        "sema-daemon is running (socket: {}).",
+        paths.socket_path.display()
+    );
+    println!("Restart or reload MCP in any already-open IDE/agent window to pick up `sema`.");
+    Ok(())
+}
+
+fn handle_init(args: InitArgs) -> Result<()> {
+    let root = resolve_workspace_arg(args.workspace)?;
+    let clients = resolve_clients(args.clients);
+    let opts = InitOptions {
+        clients: clients.clone(),
+        install_hooks: !args.no_hooks,
+        create_backups: !args.no_backup,
+    };
+    let sema_bin = current_sema_bin();
+    let bin_str = sema_bin.to_string_lossy().to_string();
+
+    let client_names: Vec<&str> = clients.iter().map(|c| c.as_str()).collect();
+    println!("Clients configured: {}", client_names.join(", "));
+
+    if args.global {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME environment variable is not set")?;
+        let global_report = init_global_clients(&home, &sema_bin, &opts)
+            .context("failed to configure global AI client settings")?;
+        print_init_report("Global AI Tool Integrations:", &global_report);
+        println!();
+    }
+
+    let report = init_workspace_with_bin(&root, &bin_str, &opts)
+        .context("failed to initialize Sema in workspace")?;
+    print_init_report(&format!("Initialized Sema in {}:", root.display()), &report);
     Ok(())
 }
 

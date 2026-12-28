@@ -66,18 +66,23 @@ Without a local control plane, parallel agents collide:
 
 ---
 
-## Quick Start
+## Quick Start (One Command!)
 
-### Build & Install from Source (Pure Rust)
+### 1. Install `sema` (Pure Rust)
 ```bash
+cargo install --git https://github.com/dayahimour/sema sema-cli
+# or locally from a clone:
 cargo install --path crates/sema-cli
 ```
 
-### Initialize Any Repository
+### 2. Connect ALL Your AI Agents Automatically
 ```bash
-# Auto-configures AGENTS.md, CLAUDE.md, Cursor rules, MCP configs, and Claude Code hooks
-sema init
+sema setup
 ```
+`sema setup` automatically detects your installed tools (**Antigravity, Claude Code, OpenAI Codex, Cursor, OpenCode, Windsurf**), registers `sema mcp` globally (with `.sema.bak` backups), wires enforcement hooks, initializes the current repository's rules, and starts `sema-daemon` in one step!
+
+> **Using an AI agent to install Sema?** Just tell Antigravity, Claude Code, Cursor, or Codex:
+> *"Install `sema` from https://github.com/dayahimour/sema and run `sema setup`."*
 
 ### Daily Commands
 ```bash
