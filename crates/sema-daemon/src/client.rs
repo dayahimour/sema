@@ -93,15 +93,11 @@ impl DaemonClient {
     /// Spawns a detached `sema daemon --foreground` background process and waits until it answers `Ping`.
     pub async fn spawn_daemon(&self) -> Result<()> {
         self.paths.ensure_dirs()?;
-        let exe = std::env::current_exe().map_err(|err| {
-            SemaError::Ipc(format!(
-                "cannot locate current sema binary to spawn daemon: {err}"
-            ))
-        })?;
+        let exe = resolve_spawnable_sema_exe();
 
         debug!(exe = %exe.display(), socket = %self.paths.socket_path.display(), "auto-spawning sema-daemon");
 
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd = std::process::Command::new(&exe);
         cmd.args(["daemon", "--foreground"])
             .env("SEMA_STATE_DIR", &self.paths.state_dir)
             .env("SEMA_SOCKET_PATH", &self.paths.socket_path)
@@ -109,9 +105,20 @@ impl DaemonClient {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let _child = cmd
-            .spawn()
-            .map_err(|err| SemaError::Ipc(format!("failed to spawn sema daemon: {err}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Detach into its own process group so exiting the spawning CLI/MCP host
+            // never tears down the persistent local coordinator daemon.
+            cmd.process_group(0);
+        }
+
+        let _child = cmd.spawn().map_err(|err| {
+            SemaError::Ipc(format!(
+                "failed to spawn sema daemon using '{}': {err}",
+                exe.display()
+            ))
+        })?;
 
         // Poll with progressive backoff up to ~3 seconds.
         let mut delay_ms = 20u64;
@@ -128,6 +135,32 @@ impl DaemonClient {
             self.paths.socket_path.display()
         )))
     }
+}
+
+/// Resolves a live, executable path to the `sema` binary even if the running process's
+/// original binary was replaced on disk (on Linux, `/proc/self/exe` gains a ` (deleted)` suffix).
+fn resolve_spawnable_sema_exe() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.to_string_lossy();
+        if let Some(stripped) = exe_str.strip_suffix(" (deleted)") {
+            let candidate = std::path::PathBuf::from(stripped);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        if exe.exists() {
+            return exe;
+        }
+    }
+
+    if let Some(arg0) = std::env::args_os().next() {
+        let candidate = std::path::PathBuf::from(arg0);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+
+    std::path::PathBuf::from("sema")
 }
 
 #[cfg(test)]

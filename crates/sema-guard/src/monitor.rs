@@ -47,6 +47,8 @@ impl TelemetrySample {
 /// Persistent `sysinfo` wrapper keeping overhead minimal while sampling system load.
 pub struct ResourceMonitor {
     system: System,
+    tick_count: u64,
+    last_untracked: Vec<UntrackedHeavyProcess>,
 }
 
 impl fmt::Debug for ResourceMonitor {
@@ -70,39 +72,47 @@ impl ResourceMonitor {
             .with_memory(MemoryRefreshKind::everything());
         Self {
             system: System::new_with_specifics(refresh),
+            tick_count: 0,
+            last_untracked: Vec::new(),
         }
     }
 
-    /// Samples current CPU %, RAM/swap MiB, 1-minute load average, and untracked heavy processes
-    /// running inside any watched workspace directory.
+    /// Samples current CPU %, RAM/swap MiB, 1-minute load average, and (periodically or under
+    /// load) untracked heavy processes running inside any watched workspace directory.
+    ///
+    /// Keeping `/proc` process table scans gated keeps idle daemon CPU near 0% and RSS < 12 MiB.
     pub fn sample(
         &mut self,
         config: &ResourceConfig,
         watched_workspaces: &[String],
         tracked_pids: &HashSet<u32>,
     ) -> TelemetrySample {
+        self.tick_count = self.tick_count.saturating_add(1);
         self.system.refresh_cpu_usage();
         self.system.refresh_memory();
 
+        let cpu_percent = self.system.global_cpu_usage();
         let total_mem = self.system.total_memory();
         let avail_mem = self.system.available_memory();
         let used_mem = total_mem.saturating_sub(avail_mem);
         let load = System::load_average();
 
-        let untracked_heavy_processes = if watched_workspaces.is_empty() {
-            Vec::new()
-        } else {
-            self.scan_untracked_heavy_processes(config, watched_workspaces, tracked_pids)
-        };
+        // Only scan the full OS process table when CPU load is elevated (>25%) or every 8th tick (~16s).
+        if watched_workspaces.is_empty() {
+            self.last_untracked.clear();
+        } else if cpu_percent >= 25.0 || self.tick_count.is_multiple_of(8) {
+            self.last_untracked =
+                self.scan_untracked_heavy_processes(config, watched_workspaces, tracked_pids);
+        }
 
         TelemetrySample {
-            cpu_percent: self.system.global_cpu_usage(),
+            cpu_percent,
             ram_used_mb: bytes_to_mib(used_mem),
             ram_free_mb: bytes_to_mib(avail_mem),
             swap_used_mb: bytes_to_mib(self.system.used_swap()),
             swap_total_mb: bytes_to_mib(self.system.total_swap()),
             load_avg_1m: load.one,
-            untracked_heavy_processes,
+            untracked_heavy_processes: self.last_untracked.clone(),
         }
     }
 

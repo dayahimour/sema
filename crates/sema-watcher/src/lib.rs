@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use notify::RecursiveMode;
+use notify::{RecursiveMode, Watcher};
 use notify_debouncer_mini::{DebouncedEvent, Debouncer, new_debouncer};
 use sema_core::{Result, SemaError};
 use tokio::sync::mpsc;
@@ -21,6 +21,8 @@ const IGNORED_DIRS: &[&str] = &[
     "build",
     ".next",
     ".turbo",
+    ".dart_tool",
+    ".gradle",
     "__pycache__",
     ".venv",
     "venv",
@@ -98,10 +100,7 @@ impl WorkspaceWatcher {
         )
         .map_err(|err| SemaError::Io(std::io::Error::other(err.to_string())))?;
 
-        debouncer
-            .watcher()
-            .watch(&canonical, RecursiveMode::Recursive)
-            .map_err(|err| SemaError::Io(std::io::Error::other(err.to_string())))?;
+        watch_non_ignored_dirs(debouncer.watcher(), &canonical)?;
 
         debug!(workspace = %canonical.display(), "started filesystem watcher");
         self.watchers.insert(canonical, debouncer);
@@ -113,6 +112,43 @@ impl WorkspaceWatcher {
     pub fn watched_count(&self) -> usize {
         self.watchers.len()
     }
+}
+
+/// Registers `NonRecursive` OS watches only on directories outside `IGNORED_DIRS`, avoiding
+/// walking huge build/dependency trees (`target/`, `node_modules/`, `.git/`, `.dart_tool/`)
+/// and keeping startup latency, RAM, and `inotify` watch usage minimal.
+fn watch_non_ignored_dirs(watcher: &mut dyn Watcher, root: &Path) -> Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut watched_dirs = 0usize;
+    const MAX_WATCHED_DIRS: usize = 2048;
+
+    while let Some(dir) = stack.pop() {
+        if watched_dirs >= MAX_WATCHED_DIRS {
+            break;
+        }
+        watcher
+            .watch(&dir, RecursiveMode::NonRecursive)
+            .map_err(|err| SemaError::Io(std::io::Error::other(err.to_string())))?;
+        watched_dirs += 1;
+
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if IGNORED_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            stack.push(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// Converts an OS path into a normalized workspace-relative path, or returns `None` if ignored.

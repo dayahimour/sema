@@ -308,8 +308,11 @@ pub fn init_workspace_with_bin(
     ensure_git_info_exclude(workspace_root);
 
     // 2. Always maintain `AGENTS.md` (universal standard across Antigravity, Codex, OpenCode, etc.).
+    //    Match case-insensitively (e.g. existing `agents.md` on Linux) to avoid creating duplicates.
+    let agents_md = find_existing_case_insensitive(workspace_root, "AGENTS.md")
+        .unwrap_or_else(|| workspace_root.join("AGENTS.md"));
     upsert_marked_file(
-        &workspace_root.join("AGENTS.md"),
+        &agents_md,
         &managed_rule_snippet(),
         None,
         opts.create_backups,
@@ -324,10 +327,18 @@ pub fn init_workspace_with_bin(
     for &client in &opts.clients {
         match client {
             ClientKind::ClaudeCode => {
-                let claude_md = workspace_root.join("CLAUDE.md");
-                if scaffold || claude_md.exists() {
+                let existing_claude = find_existing_case_insensitive(workspace_root, "CLAUDE.md");
+                if let Some(claude_md) = existing_claude {
                     upsert_marked_file(
                         &claude_md,
+                        &managed_rule_snippet(),
+                        None,
+                        opts.create_backups,
+                        &mut report,
+                    )?;
+                } else if scaffold {
+                    upsert_marked_file(
+                        &workspace_root.join("CLAUDE.md"),
                         &managed_rule_snippet(),
                         None,
                         opts.create_backups,
@@ -429,6 +440,22 @@ pub fn init_workspace_with_bin(
     }
 
     Ok(report)
+}
+
+/// Finds an existing file in `dir` matching `target_name` case-insensitively (e.g. `agents.md` vs `AGENTS.md`).
+fn find_existing_case_insensitive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let exact = dir.join(target_name);
+    if exact.exists() {
+        return Some(exact);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().eq_ignore_ascii_case(target_name) && entry.path().is_file() {
+            return Some(entry.path());
+        }
+    }
+    None
 }
 
 /// Best-effort local Git exclusion of `.sema/handoffs/` in `.git/info/exclude`
@@ -1011,6 +1038,29 @@ mod tests {
         assert!(!root.join(".cursor/mcp.json").exists());
         assert!(!root.join("opencode.json").exists());
         assert!(!root.join(".windsurfrules").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reuses_existing_lowercase_agents_md_without_creating_duplicate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        std::fs::write(root.join("agents.md"), "# Existing lowercase agents file\n")?;
+        let opts = InitOptions {
+            clients: ClientKind::all(),
+            install_hooks: true,
+            create_backups: false,
+            scaffold_missing_client_files: false,
+        };
+
+        let report = init_workspace(root, &opts)?;
+        assert_eq!(report.created.len(), 1); // Only `.sema/config.toml`
+        assert_eq!(report.updated.len(), 1); // Updated `agents.md`
+        assert!(!root.join("AGENTS.md").exists());
+        let content = std::fs::read_to_string(root.join("agents.md"))?;
+        assert!(content.contains("# Existing lowercase agents file"));
+        assert!(content.contains(MARKER_START));
         Ok(())
     }
 

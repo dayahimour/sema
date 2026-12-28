@@ -16,7 +16,11 @@ pub struct RuntimePaths {
 
 impl RuntimePaths {
     /// Resolves runtime paths using environment overrides (`SEMA_STATE_DIR`, `SEMA_SOCKET_PATH`),
-    /// then XDG directories (`XDG_RUNTIME_DIR`, `XDG_STATE_HOME`), falling back to `~/.local/state/sema`.
+    /// then `$XDG_STATE_HOME/sema`, falling back to `~/.local/state/sema`.
+    ///
+    /// Keeping socket, lock, PID, and DB inside one canonical `$HOME`-derived directory
+    /// guarantees zero split-brain between GUI IDEs (which may strip `XDG_RUNTIME_DIR`) and
+    /// terminal CLI agents.
     pub fn resolve() -> Result<Self> {
         let state_dir = if let Some(dir) = std::env::var_os("SEMA_STATE_DIR") {
             PathBuf::from(dir)
@@ -34,13 +38,7 @@ impl RuntimePaths {
             ));
         };
 
-        let runtime_dir = if std::env::var_os("SEMA_STATE_DIR").is_some() {
-            state_dir.clone()
-        } else if let Some(xdg_runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            PathBuf::from(xdg_runtime).join("sema")
-        } else {
-            state_dir.clone()
-        };
+        let runtime_dir = state_dir.clone();
 
         let socket_path = if let Some(sock) = std::env::var_os("SEMA_SOCKET_PATH") {
             PathBuf::from(sock)
