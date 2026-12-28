@@ -7,6 +7,11 @@ repository.workspace = true
 description = "Auto-configuration adapters for Antigravity, Claude Code, Cursor, Codex, OpenCode, and hooks"
 
 [dependencies]
+sema-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

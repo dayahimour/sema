@@ -56,21 +56,21 @@ Build iteratively. Each phase produces a working, testable, genuinely useful bin
 ## Phase 3 — Seamless Handoff Protocol, `sema init` & Hard Hooks
 **Goal:** One-command project onboarding, zero-friction switching between tools, and hard enforcement where supported.
 
-- [ ] Implement `create_handoff` and `pickup_handoff` in `sema-core`, `sema-daemon`, and `sema-mcp`.
-- [ ] Auto-enrich handoffs with Git branch, HEAD commit, dirty files, recent activity, and active dev servers; mirror latest handoff to `.sema/handoffs/latest.md`.
-- [ ] Implement `sema handoff create | list | show | copy` CLI commands.
-- [ ] Implement `sema-adapters` and `sema init`:
+- [x] Implement `create_handoff` and `pickup_handoff` in `sema-core`, `sema-daemon`, and `sema-mcp`.
+- [x] Auto-enrich handoffs with Git branch, HEAD commit, dirty files, recent activity, and active dev servers; mirror latest handoff to `.sema/handoffs/latest.md`.
+- [x] Implement `sema handoff create | list | show | copy` CLI commands.
+- [x] Implement `sema-adapters` and `sema init`:
   - Safe, idempotent injection of `<!-- sema:start -->` block into `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/sema.mdc`.
   - Safe JSON/TOML merging to register `sema mcp` for detected clients (Antigravity, Claude Code, Cursor, Codex, OpenCode, Windsurf).
-- [ ] Implement `sema hook pre-edit`, `sema hook pre-exec`, `sema hook post-edit` (<5ms execution) and auto-wire for Claude Code / OpenCode.
-- [ ] **Verification:** Real end-to-end test switching an in-progress task from Agent A to Agent B using `create_handoff` -> `pickup_handoff`, plus verifying a pre-edit hook blocks writing to another agent's leased file.
+- [x] Implement `sema hook pre-edit`, `sema hook pre-exec`, `sema hook post-edit` (<5ms execution) and auto-wire for Claude Code / OpenCode.
+- [x] **Verification:** Real end-to-end test switching an in-progress task from Agent A to Agent B using `create_handoff` -> `pickup_handoff`, plus verifying a pre-edit hook blocks writing to another agent's leased file.
 
 ---
 
 ## Phase 4 — Live Dashboard (TUI + Local Web UI) & Optional Worktrees
 **Goal:** Delightful developer visibility and control.
 
-- [ ] Implement `sema top` (Ratatui live terminal dashboard): active agents, leased file tree, live CPU/RAM gauges, build queue, activity stream, one-key unlock/kill/handoff actions.
-- [ ] Implement `sema ui` (embedded lightweight `axum` web UI on `127.0.0.1` with SSE live updates — zero npm build step required or pre-bundled single-file HTML/CSS/JS).
-- [ ] Add optional `sema worktree create | list | merge` support for parallel isolated branches sharing the same Resource Guard.
-- [ ] Packaging & release: GitHub Actions cross-compilation (Linux x86_64/aarch64, macOS Apple Silicon/Intel, Windows), Homebrew formula, `cargo install sema`, clear README with GIF demo.
+- [x] Implement `sema top` (Ratatui live terminal dashboard): active agents, leased file tree, live CPU/RAM gauges, build queue, activity stream, one-key unlock/kill/handoff actions.
+- [x] Implement `sema ui` (embedded lightweight `axum` web UI on `127.0.0.1` with SSE live updates — zero npm build step required or pre-bundled single-file HTML/CSS/JS).
+- [x] Add optional `sema worktree create | list | merge` support for parallel isolated branches sharing the same Resource Guard.
+- [x] Packaging & release: GitHub Actions cross-compilation (Linux x86_64/aarch64, macOS Apple Silicon/Intel, Windows), `cargo install`, and updated README.

@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sema_core::ipc::{
-    AcquireJobSlotParams, AcquireJobSlotResult, IpcPayload, IpcRequest, IpcResponse,
-    ReleaseJobSlotResult,
+    AcquireJobSlotParams, AcquireJobSlotResult, CheckExecHookParams, HookDecision, IpcPayload,
+    IpcRequest, IpcResponse, ReleaseJobSlotResult,
 };
 use sema_core::paths::canonicalize_workspace_root;
 use sema_core::{Result, RuntimePaths, SemaConfig, SemaError};
+use sema_guard::monitor::is_heavy_command;
 use sema_guard::{AcquireOutcome, HeavyJobQueue, ResourceMonitor};
 use sema_store::{SemaStore, now_unix_secs};
 use sema_watcher::{FsChangeEvent, WorkspaceWatcher};
@@ -560,6 +561,7 @@ async fn dispatch_request(
         IpcRequest::SystemResources => {
             IpcResponse::ok(IpcPayload::SystemResources(state.job_queue.snapshot()))
         }
+        IpcRequest::CheckExecHook(params) => handle_check_exec_hook(params, state).await,
         IpcRequest::AcquireJobSlot(params) => handle_acquire_job_slot(params, state).await,
         IpcRequest::ReleaseJobSlot(params) => {
             state.job_queue.release(&params.job_id);
@@ -598,6 +600,61 @@ async fn dispatch_request(
             flatten_blocking_result(res)
         }
     }
+}
+
+async fn handle_check_exec_hook(params: CheckExecHookParams, state: &DaemonState) -> IpcResponse {
+    let ws_cfg = canonicalize_workspace_root(Path::new(&params.workspace_path))
+        .ok()
+        .and_then(|root| SemaConfig::load_for_workspace(&root).ok())
+        .unwrap_or_default();
+
+    if !is_heavy_command(&params.command, &ws_cfg.resources) {
+        return IpcResponse::ok(IpcPayload::HookDecision(HookDecision {
+            allowed: true,
+            reason: None,
+            message: None,
+        }));
+    }
+
+    let snap = state.job_queue.snapshot();
+    if snap.can_run_heavy_job {
+        return IpcResponse::ok(IpcPayload::HookDecision(HookDecision {
+            allowed: true,
+            reason: None,
+            message: None,
+        }));
+    }
+
+    let store_clone = Arc::clone(&state.store);
+    let blocking = tokio::task::spawn_blocking(move || {
+        store_clone
+            .lock()
+            .ok()
+            .and_then(|mut g| g.list_running_heavy_jobs(now_unix_secs()).ok())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
+    let blocking_summary = blocking
+        .first()
+        .map(|b| format!("Active build by {} (`{}`). ", b.owner, b.command))
+        .unwrap_or_default();
+
+    let msg = format!(
+        "[sema] DEFERRED: {blocking_summary}CPU: {:.1}%, RAM free: {} MiB, slots: {}/{}. Wait or run via `sema run -- {}` to queue safely.",
+        snap.cpu_percent,
+        snap.ram_free_mb,
+        snap.heavy_slots_used,
+        snap.heavy_slots_max,
+        params.command
+    );
+
+    IpcResponse::ok(IpcPayload::HookDecision(HookDecision {
+        allowed: false,
+        reason: Some("resource_guard_busy".to_string()),
+        message: Some(msg),
+    }))
 }
 
 async fn handle_acquire_job_slot(params: AcquireJobSlotParams, state: &DaemonState) -> IpcResponse {
@@ -717,6 +774,25 @@ fn execute_store_request(req: IpcRequest, state: &DaemonState) -> Result<IpcPayl
         IpcRequest::StopService(params) => Ok(IpcPayload::StopService(
             guard.stop_service(&params, now_unix_secs())?,
         )),
+        IpcRequest::CreateHandoff(params) => Ok(IpcPayload::CreateHandoff(
+            guard.create_handoff(&params, now_unix_secs())?,
+        )),
+        IpcRequest::PickupHandoff(params) => Ok(IpcPayload::PickupHandoff(
+            guard.pickup_handoff(&params, now_unix_secs())?,
+        )),
+        IpcRequest::ListHandoffs(params) => {
+            Ok(IpcPayload::ListHandoffs(guard.list_handoffs(&params)?))
+        }
+        IpcRequest::ShowHandoff(params) => {
+            Ok(IpcPayload::ShowHandoff(guard.show_handoff(&params)?))
+        }
+        IpcRequest::CheckEditHook(params) => Ok(IpcPayload::HookDecision(
+            guard.check_edit_hook(&params, now_unix_secs())?,
+        )),
+        IpcRequest::PostEditHook(params) => {
+            guard.record_post_edit_hook(&params, now_unix_secs())?;
+            Ok(IpcPayload::Ack)
+        }
         IpcRequest::Heartbeat { agent_id } => {
             guard.heartbeat(&agent_id, state.default_ttl_secs)?;
             Ok(IpcPayload::Ack)
@@ -728,6 +804,7 @@ fn execute_store_request(req: IpcRequest, state: &DaemonState) -> Result<IpcPayl
         IpcRequest::Ping
         | IpcRequest::Shutdown
         | IpcRequest::SystemResources
+        | IpcRequest::CheckExecHook(_)
         | IpcRequest::AcquireJobSlot(_)
         | IpcRequest::ReleaseJobSlot(_) => Ok(IpcPayload::Ack),
     }

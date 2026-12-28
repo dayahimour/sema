@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ActivityEvent, AgentStatus, JobCategory, LeaseConflict, LeaseMode, ResourceSnapshot,
+    ActivityEvent, AgentStatus, Handoff, JobCategory, LeaseConflict, LeaseMode, ResourceSnapshot,
 };
 
 /// IPC request envelope sent from CLI / MCP bridge / hooks to `sema-daemon`.
@@ -22,6 +22,13 @@ pub enum IpcRequest {
     RegisterService(RegisterServiceParams),
     StopService(StopServiceParams),
     SystemResources,
+    CreateHandoff(CreateHandoffParams),
+    PickupHandoff(PickupHandoffParams),
+    ListHandoffs(ListHandoffsParams),
+    ShowHandoff(ShowHandoffParams),
+    CheckEditHook(CheckEditHookParams),
+    CheckExecHook(CheckExecHookParams),
+    PostEditHook(PostEditHookParams),
     Heartbeat { agent_id: String },
     DisconnectAgent { agent_id: String },
 }
@@ -65,6 +72,11 @@ pub enum IpcPayload {
     RegisterService(RegisterServiceResult),
     StopService(StopServiceResult),
     SystemResources(ResourceSnapshot),
+    CreateHandoff(CreateHandoffResult),
+    PickupHandoff(PickupHandoffResult),
+    ListHandoffs(ListHandoffsResult),
+    ShowHandoff(ShowHandoffResult),
+    HookDecision(HookDecision),
 }
 
 // --- Request & Response DTOs aligned with docs/MCP_SPEC.md ---
@@ -359,4 +371,122 @@ pub struct StopServiceParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StopServiceResult {
     pub stopped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateHandoffParams {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub workspace_path: String,
+    #[serde(default = "default_client_custom")]
+    pub from_client: String,
+    pub title: String,
+    pub goal: String,
+    #[serde(default)]
+    pub completed: Vec<String>,
+    #[serde(default)]
+    pub remaining: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub resume_prompt: String,
+    #[serde(default)]
+    pub to_client_hint: Option<String>,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    #[serde(default = "default_wait_true")]
+    pub release_my_leases: bool,
+}
+
+fn default_client_custom() -> String {
+    "custom".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateHandoffResult {
+    pub handoff_id: String,
+    pub markdown_path: String,
+    pub git_branch: Option<String>,
+    pub git_commit: Option<String>,
+    pub touched_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickupHandoffParams {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub workspace_path: String,
+    #[serde(default)]
+    pub handoff_id: Option<String>,
+    #[serde(default = "default_wait_true")]
+    pub auto_claim_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickupHandoffResult {
+    pub handoff: Handoff,
+    pub git_status_short: Vec<String>,
+    pub active_peers: Vec<AgentStatusView>,
+    pub active_services: Vec<ActiveServiceView>,
+    pub claimed_files: Vec<String>,
+    pub claim_conflicts: Vec<LeaseConflict>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListHandoffsParams {
+    pub workspace_path: String,
+    #[serde(default)]
+    pub include_all: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListHandoffsResult {
+    pub handoffs: Vec<Handoff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShowHandoffParams {
+    pub workspace_path: String,
+    #[serde(default)]
+    pub handoff_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShowHandoffResult {
+    pub handoff: Handoff,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckEditHookParams {
+    pub workspace_path: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub auto_claim: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckExecHookParams {
+    pub workspace_path: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostEditHookParams {
+    pub workspace_path: String,
+    pub file_path: String,
+    #[serde(default = "default_client_custom")]
+    pub client_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookDecision {
+    pub allowed: bool,
+    pub reason: Option<String>,
+    pub message: Option<String>,
 }

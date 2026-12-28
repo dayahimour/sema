@@ -4,6 +4,7 @@
 pub mod config;
 pub mod conflict;
 pub mod error;
+pub mod handoff;
 pub mod ipc;
 pub mod model;
 pub mod paths;

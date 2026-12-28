@@ -11,18 +11,21 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sema_core::conflict::{
     LeaseSpec, leases_conflict, normalize_pattern, normalize_workspace_relative,
 };
+use sema_core::handoff::{inspect_git_context, render_handoff_markdown};
 use sema_core::ipc::{
-    AcquireJobSlotParams, ActiveServiceView, AgentStatusView, BlockingJobView, ClaimFilesParams,
-    ClaimFilesResult, LeaseListResult, LeaseView, ListLeasesParams, LogNoteParams, LogNoteResult,
-    OpenHandoffSummary, PortConflictView, RegisterAgentParams, RegisterAgentResult,
+    AcquireJobSlotParams, ActiveServiceView, AgentStatusView, BlockingJobView, CheckEditHookParams,
+    ClaimFilesParams, ClaimFilesResult, CreateHandoffParams, CreateHandoffResult, HookDecision,
+    LeaseListResult, LeaseView, ListHandoffsParams, ListHandoffsResult, ListLeasesParams,
+    LogNoteParams, LogNoteResult, OpenHandoffSummary, PickupHandoffParams, PickupHandoffResult,
+    PortConflictView, PostEditHookParams, RegisterAgentParams, RegisterAgentResult,
     RegisterServiceParams, RegisterServiceResult, ReleaseFilesParams, ReleaseFilesResult,
-    RunningJobView, StopServiceParams, StopServiceResult, UnlockLeaseParams, UnlockLeaseResult,
-    WorkspaceStatusParams, WorkspaceStatusResult,
+    RunningJobView, ShowHandoffParams, ShowHandoffResult, StopServiceParams, StopServiceResult,
+    UnlockLeaseParams, UnlockLeaseResult, WorkspaceStatusParams, WorkspaceStatusResult,
 };
 use sema_core::paths::canonicalize_workspace_root;
 use sema_core::{
-    ActivityEvent, AgentStatus, EventType, LeaseConflict, LeaseMode, ResourceSnapshot, Result,
-    SemaConfig, SemaError, Workspace,
+    ActivityEvent, AgentStatus, EventType, Handoff, HandoffStatus, LeaseConflict, LeaseMode,
+    ResourceSnapshot, Result, SemaConfig, SemaError, Workspace,
 };
 use uuid::Uuid;
 
@@ -1651,6 +1654,747 @@ impl SemaStore {
         tx.commit().map_err(map_sql_err)?;
         Ok(warnings)
     }
+
+    /// Creates a Git-enriched handoff snapshot, optionally releases caller's leases, and exports
+    /// `.sema/handoffs/latest.md`.
+    pub fn create_handoff(
+        &mut self,
+        req: &CreateHandoffParams,
+        now: i64,
+    ) -> Result<CreateHandoffResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+        let ws_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| root_str.clone());
+
+        let git_ctx = inspect_git_context(&root_path);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let ws = ensure_workspace_tx(&tx, &root_str, &ws_name, now)?;
+
+        let (from_client, agent_leases) = match req.agent_id.as_deref() {
+            Some(aid) => {
+                let disp = tx
+                    .query_row(
+                        "SELECT display_name FROM agents WHERE id = ?1",
+                        params![aid],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(map_sql_err)?
+                    .unwrap_or_else(|| req.from_client.clone());
+                let leases = collect_agent_lease_paths_tx(&tx, aid)?;
+                (disp, leases)
+            }
+            None => (req.from_client.clone(), Vec::new()),
+        };
+
+        // Merge explicit touched files + git dirty files + agent's active leased paths (deduped).
+        let mut touched_files = Vec::new();
+        let mut seen = HashSet::new();
+        for f in req
+            .touched_files
+            .iter()
+            .chain(git_ctx.dirty_files.iter())
+            .chain(agent_leases.iter())
+        {
+            if let Ok(norm) = normalize_workspace_relative(f, &root_path)
+                && seen.insert(norm.clone())
+            {
+                touched_files.push(norm);
+            }
+        }
+
+        let handoff_id = format!("ho_{}", Uuid::now_v7());
+        let touched_json = serde_json::to_string(&touched_files)?;
+        let completed_json = serde_json::to_string(&req.completed)?;
+        let remaining_json = serde_json::to_string(&req.remaining)?;
+        let blockers_json = serde_json::to_string(&req.blockers)?;
+
+        tx.execute(
+            "INSERT INTO handoffs
+             (id, workspace_id, from_agent_id, from_client, to_client_hint, title, goal,
+              git_branch, git_commit, touched_files, completed_json, remaining_json, blockers_json,
+              resume_prompt, status, picked_up_by, created_at, picked_up_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'open', NULL, ?15, NULL)",
+            params![
+                &handoff_id,
+                &ws.id,
+                &req.agent_id,
+                &from_client,
+                &req.to_client_hint,
+                &req.title,
+                &req.goal,
+                &git_ctx.branch,
+                &git_ctx.commit,
+                &touched_json,
+                &completed_json,
+                &remaining_json,
+                &blockers_json,
+                &req.resume_prompt,
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        if req.release_my_leases
+            && let Some(aid) = req.agent_id.as_deref()
+        {
+            tx.execute(
+                "DELETE FROM file_leases WHERE workspace_id = ?1 AND agent_id = ?2",
+                params![&ws.id, aid],
+            )
+            .map_err(map_sql_err)?;
+        }
+
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &ws.id,
+                &req.agent_id,
+                &from_client,
+                EventType::Handoff.as_str(),
+                &touched_json,
+                format!("Created handoff '{}': {}", req.title, handoff_id),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        let active_services = load_active_services_tx(&tx, &ws.id)?;
+        tx.commit().map_err(map_sql_err)?;
+
+        let handoff = Handoff {
+            id: handoff_id.clone(),
+            workspace_id: ws.id,
+            from_agent_id: req.agent_id.clone(),
+            from_client,
+            to_client_hint: req.to_client_hint.clone(),
+            title: req.title.clone(),
+            goal: req.goal.clone(),
+            git_branch: git_ctx.branch.clone(),
+            git_commit: git_ctx.commit.clone(),
+            touched_files: touched_files.clone(),
+            completed: req.completed.clone(),
+            remaining: req.remaining.clone(),
+            blockers: req.blockers.clone(),
+            resume_prompt: req.resume_prompt.clone(),
+            status: HandoffStatus::Open,
+            picked_up_by: None,
+            created_at: now,
+            picked_up_at: None,
+        };
+
+        // Best-effort Markdown mirror to `.sema/handoffs/latest.md` + `<id>.md`.
+        let md = render_handoff_markdown(&handoff, &active_services);
+        let handoff_dir = root_path.join(".sema").join("handoffs");
+        let latest_rel = ".sema/handoffs/latest.md".to_string();
+        if std::fs::create_dir_all(&handoff_dir).is_ok() {
+            let _ = std::fs::write(handoff_dir.join("latest.md"), &md);
+            let _ = std::fs::write(handoff_dir.join(format!("{handoff_id}.md")), &md);
+        }
+
+        Ok(CreateHandoffResult {
+            handoff_id,
+            markdown_path: latest_rel,
+            git_branch: git_ctx.branch,
+            git_commit: git_ctx.commit,
+            touched_files,
+        })
+    }
+
+    /// Picks up the latest open (or specific) handoff, marks it `picked_up`, and optionally
+    /// claims non-conflicting touched files automatically.
+    pub fn pickup_handoff(
+        &mut self,
+        req: &PickupHandoffParams,
+        now: i64,
+    ) -> Result<PickupHandoffResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+        let config = SemaConfig::load_for_workspace(&root_path)?;
+        let git_ctx = inspect_git_context(&root_path);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let ws_id: String = tx
+            .query_row(
+                "SELECT id FROM workspaces WHERE root_path = ?1",
+                params![&root_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| SemaError::NotFound {
+                entity: "handoff",
+                id: req
+                    .handoff_id
+                    .clone()
+                    .unwrap_or_else(|| "latest".to_string()),
+            })?;
+
+        let mut handoff = load_handoff_tx(&tx, &ws_id, req.handoff_id.as_deref(), true)?
+            .ok_or_else(|| SemaError::NotFound {
+                entity: "handoff",
+                id: req
+                    .handoff_id
+                    .clone()
+                    .unwrap_or_else(|| "latest open".to_string()),
+            })?;
+
+        let (picker_name, picker_worktree) = match req.agent_id.as_deref() {
+            Some(aid) => tx
+                .query_row(
+                    "SELECT display_name, worktree_path FROM agents WHERE id = ?1",
+                    params![aid],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .unwrap_or_else(|| ("cli".to_string(), None)),
+            None => ("cli".to_string(), None),
+        };
+
+        tx.execute(
+            "UPDATE handoffs SET status = 'picked_up', picked_up_by = ?1, picked_up_at = ?2 WHERE id = ?3",
+            params![&picker_name, now, &handoff.id],
+        )
+        .map_err(map_sql_err)?;
+        handoff.status = HandoffStatus::PickedUp;
+        handoff.picked_up_by = Some(picker_name.clone());
+        handoff.picked_up_at = Some(now);
+
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                &ws_id,
+                &req.agent_id,
+                &picker_name,
+                EventType::Handoff.as_str(),
+                serde_json::to_string(&handoff.touched_files)?,
+                format!("Picked up handoff '{}': {}", handoff.title, handoff.id),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        // Auto-claim non-conflicting touched files if requested and caller is a registered agent.
+        let mut claimed_files = Vec::new();
+        let mut claim_conflicts = Vec::new();
+        if req.auto_claim_files
+            && let Some(aid) = req.agent_id.as_deref()
+            && !handoff.touched_files.is_empty()
+        {
+            tx.execute(
+                "DELETE FROM file_leases WHERE workspace_id = ?1 AND expires_at <= ?2",
+                params![&ws_id, now],
+            )
+            .map_err(map_sql_err)?;
+
+            let active_leases = load_active_leases_tx(&tx, &ws_id, now)?;
+            let expires_at =
+                now.saturating_add(i64::try_from(config.leases.default_ttl_secs).unwrap_or(300));
+
+            for path in &handoff.touched_files {
+                let req_spec = LeaseSpec {
+                    agent_id: aid,
+                    worktree_path: picker_worktree.as_deref(),
+                    mode: LeaseMode::Exclusive,
+                    pattern: path,
+                };
+                let mut blocked = false;
+                for lease in &active_leases {
+                    let held_spec = LeaseSpec {
+                        agent_id: &lease.agent_id,
+                        worktree_path: lease.worktree_path.as_deref(),
+                        mode: lease.mode,
+                        pattern: &lease.path_pattern,
+                    };
+                    if leases_conflict(&req_spec, &held_spec)? {
+                        claim_conflicts.push(LeaseConflict {
+                            requested_path: path.clone(),
+                            held_by: lease.owner_display_name.clone(),
+                            held_pattern: lease.path_pattern.clone(),
+                            mode: lease.mode,
+                            intent: lease.intent.clone(),
+                            expires_in_secs: (lease.expires_at - now).max(0),
+                        });
+                        blocked = true;
+                    }
+                }
+                if !blocked {
+                    let existing_own: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM file_leases WHERE workspace_id = ?1 AND agent_id = ?2 AND path_pattern = ?3",
+                            params![&ws_id, aid, path],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sql_err)?;
+                    if let Some(lid) = existing_own {
+                        tx.execute(
+                            "UPDATE file_leases SET expires_at = ?1 WHERE id = ?2",
+                            params![expires_at, lid],
+                        )
+                        .map_err(map_sql_err)?;
+                    } else {
+                        let lid = format!("ls_{}", Uuid::now_v7());
+                        tx.execute(
+                            "INSERT INTO file_leases
+                             (id, workspace_id, agent_id, path_pattern, mode, intent, acquired_at, expires_at)
+                             VALUES (?1, ?2, ?3, ?4, 'exclusive', ?5, ?6, ?7)",
+                            params![
+                                &lid,
+                                &ws_id,
+                                aid,
+                                path,
+                                format!("Handoff: {}", handoff.title),
+                                now,
+                                expires_at
+                            ],
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    claimed_files.push(path.clone());
+                }
+            }
+        }
+
+        let active_services = load_active_services_tx(&tx, &ws_id)?;
+        let active_peers = load_active_agents_tx(&tx, &ws_id, now)?;
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(PickupHandoffResult {
+            handoff,
+            git_status_short: git_ctx.status_short,
+            active_peers,
+            active_services,
+            claimed_files,
+            claim_conflicts,
+        })
+    }
+
+    /// Lists handoffs for a workspace (only open by default, or all when `include_all = true`).
+    pub fn list_handoffs(&mut self, req: &ListHandoffsParams) -> Result<ListHandoffsResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+
+        let ws_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM workspaces WHERE root_path = ?1",
+                params![&root_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some(ws_id) = ws_id else {
+            return Ok(ListHandoffsResult {
+                handoffs: Vec::new(),
+            });
+        };
+
+        let sql = if req.include_all {
+            "SELECT id, workspace_id, from_agent_id, from_client, to_client_hint, title, goal,
+                    git_branch, git_commit, touched_files, completed_json, remaining_json,
+                    blockers_json, resume_prompt, status, picked_up_by, created_at, picked_up_at
+             FROM handoffs WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT 50"
+        } else {
+            "SELECT id, workspace_id, from_agent_id, from_client, to_client_hint, title, goal,
+                    git_branch, git_commit, touched_files, completed_json, remaining_json,
+                    blockers_json, resume_prompt, status, picked_up_by, created_at, picked_up_at
+             FROM handoffs WHERE workspace_id = ?1 AND status = 'open' ORDER BY created_at DESC LIMIT 50"
+        };
+
+        let mut stmt = self.conn.prepare(sql).map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![&ws_id], parse_handoff_row)
+            .map_err(map_sql_err)?;
+        let mut handoffs = Vec::new();
+        for row in rows {
+            handoffs.push(row.map_err(map_sql_err)?);
+        }
+
+        Ok(ListHandoffsResult { handoffs })
+    }
+
+    /// Shows a specific handoff (or the latest open handoff) along with its rendered Markdown.
+    pub fn show_handoff(&mut self, req: &ShowHandoffParams) -> Result<ShowHandoffResult> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sql_err)?;
+
+        let ws_id: String = tx
+            .query_row(
+                "SELECT id FROM workspaces WHERE root_path = ?1",
+                params![&root_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| SemaError::NotFound {
+                entity: "handoff",
+                id: req
+                    .handoff_id
+                    .clone()
+                    .unwrap_or_else(|| "latest".to_string()),
+            })?;
+
+        let handoff =
+            load_handoff_tx(&tx, &ws_id, req.handoff_id.as_deref(), false)?.ok_or_else(|| {
+                SemaError::NotFound {
+                    entity: "handoff",
+                    id: req
+                        .handoff_id
+                        .clone()
+                        .unwrap_or_else(|| "latest".to_string()),
+                }
+            })?;
+        let active_services = load_active_services_tx(&tx, &ws_id)?;
+        let markdown = render_handoff_markdown(&handoff, &active_services);
+        tx.commit().map_err(map_sql_err)?;
+
+        Ok(ShowHandoffResult { handoff, markdown })
+    }
+
+    /// Evaluates a fast pre-edit enforcement hook (`sema hook pre-edit`).
+    pub fn check_edit_hook(&mut self, req: &CheckEditHookParams, now: i64) -> Result<HookDecision> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+
+        let Ok(norm_path) = normalize_workspace_relative(&req.file_path, &root_path) else {
+            // Outside workspace or non-project path -> do not block external files.
+            return Ok(HookDecision {
+                allowed: true,
+                reason: None,
+                message: None,
+            });
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let ws_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM workspaces WHERE root_path = ?1",
+                params![&root_str],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+
+        let Some(ws_id) = ws_id else {
+            return Ok(HookDecision {
+                allowed: true,
+                reason: None,
+                message: None,
+            });
+        };
+
+        tx.execute(
+            "DELETE FROM file_leases WHERE workspace_id = ?1 AND expires_at <= ?2",
+            params![&ws_id, now],
+        )
+        .map_err(map_sql_err)?;
+
+        let active_leases = load_active_leases_tx(&tx, &ws_id, now)?;
+        let caller_id = req.agent_id.as_deref().unwrap_or("__hook_caller__");
+        let caller_client = req
+            .client_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let probe = LeaseSpec {
+            agent_id: caller_id,
+            worktree_path: req.worktree_path.as_deref(),
+            mode: LeaseMode::Exclusive,
+            pattern: &norm_path,
+        };
+
+        for lease in &active_leases {
+            // If hook knows only display/client name and not agent_id, avoid blocking if exact owner matches.
+            if req.agent_id.is_none()
+                && let Some(client) = caller_client
+                && lease.owner_display_name == client
+            {
+                continue;
+            }
+            let held = LeaseSpec {
+                agent_id: &lease.agent_id,
+                worktree_path: lease.worktree_path.as_deref(),
+                mode: lease.mode,
+                pattern: &lease.path_pattern,
+            };
+            if leases_conflict(&probe, &held)? {
+                let remaining = (lease.expires_at - now).max(0);
+                let msg = format!(
+                    "[sema] BLOCKED: {norm_path} is currently leased by {} (\"{}\", expires in {remaining}s). Wait or work on another file.",
+                    lease.owner_display_name, lease.intent
+                );
+                return Ok(HookDecision {
+                    allowed: false,
+                    reason: Some("file_leased".to_string()),
+                    message: Some(msg),
+                });
+            }
+        }
+
+        // Optional auto-claim mode when a valid agent_id is supplied.
+        if req.auto_claim
+            && let Some(aid) = req.agent_id.as_deref()
+        {
+            let expires_at = now.saturating_add(120);
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM file_leases WHERE workspace_id = ?1 AND agent_id = ?2 AND path_pattern = ?3",
+                    params![&ws_id, aid, &norm_path],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            if let Some(lid) = existing {
+                tx.execute(
+                    "UPDATE file_leases SET expires_at = MAX(expires_at, ?1) WHERE id = ?2",
+                    params![expires_at, lid],
+                )
+                .map_err(map_sql_err)?;
+            } else {
+                let lid = format!("ls_{}", Uuid::now_v7());
+                tx.execute(
+                    "INSERT INTO file_leases
+                     (id, workspace_id, agent_id, path_pattern, mode, intent, acquired_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, 'exclusive', 'Auto-claimed by pre-edit hook', ?5, ?6)",
+                    params![&lid, &ws_id, aid, &norm_path, now, expires_at],
+                )
+                .map_err(map_sql_err)?;
+            }
+        }
+
+        tx.commit().map_err(map_sql_err)?;
+        Ok(HookDecision {
+            allowed: true,
+            reason: None,
+            message: None,
+        })
+    }
+
+    /// Records a file edit observed by `sema hook post-edit` in the shared activity feed.
+    pub fn record_post_edit_hook(&mut self, req: &PostEditHookParams, now: i64) -> Result<()> {
+        let root_path = canonicalize_workspace_root(Path::new(&req.workspace_path))?;
+        let root_str = root_path.to_string_lossy().to_string();
+        let ws_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| root_str.clone());
+
+        let Ok(norm_path) = normalize_workspace_relative(&req.file_path, &root_path) else {
+            return Ok(());
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let ws = ensure_workspace_tx(&tx, &root_str, &ws_name, now)?;
+        let paths_json = serde_json::to_string(&[&norm_path])?;
+        tx.execute(
+            "INSERT INTO activity_log (workspace_id, agent_id, client_name, event_type, paths_json, summary, created_at)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &ws.id,
+                normalize_client_name(&req.client_name),
+                EventType::EditSummary.as_str(),
+                paths_json,
+                format!("Edited {norm_path} (post-edit hook)"),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(())
+    }
+}
+
+fn load_active_services_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &str,
+) -> Result<Vec<ActiveServiceView>> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT j.id, j.command, COALESCE(a.display_name, 'cli'), j.ports_json
+             FROM heavy_jobs j
+             LEFT JOIN agents a ON a.id = j.agent_id
+             WHERE j.workspace_id = ?1 AND j.status = 'running' AND j.category = 'dev_server'
+             ORDER BY j.started_at ASC",
+        )
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(map_sql_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, command, owner, ports_json) = row.map_err(map_sql_err)?;
+        let ports: Vec<u16> = ports_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        out.push(ActiveServiceView {
+            id,
+            command,
+            owner,
+            ports,
+        });
+    }
+    Ok(out)
+}
+
+fn load_active_agents_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &str,
+    now: i64,
+) -> Result<Vec<AgentStatusView>> {
+    let leases_raw = load_active_leases_tx(tx, workspace_id, now)?;
+    let mut leases_by_agent: HashMap<String, Vec<String>> = HashMap::new();
+    for lease in leases_raw {
+        leases_by_agent
+            .entry(lease.agent_id)
+            .or_default()
+            .push(lease.path_pattern);
+    }
+
+    let mut stmt = tx
+        .prepare(
+            "SELECT id, display_name, client_name, current_task, worktree_path, status, last_heartbeat
+             FROM agents
+             WHERE workspace_id = ?1 AND status != 'disconnected'
+             ORDER BY registered_at ASC",
+        )
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(map_sql_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, display_name, client_name, task, worktree_path, status_str, last_hb) =
+            row.map_err(map_sql_err)?;
+        let leased_paths = leases_by_agent.remove(&id).unwrap_or_default();
+        out.push(AgentStatusView {
+            id,
+            display_name,
+            client_name,
+            task,
+            worktree_path,
+            status: AgentStatus::from_db(&status_str).unwrap_or(AgentStatus::Active),
+            leased_paths,
+            last_seen_secs_ago: (now - last_hb).max(0),
+        });
+    }
+    Ok(out)
+}
+
+fn load_handoff_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &str,
+    handoff_id: Option<&str>,
+    open_only_when_latest: bool,
+) -> Result<Option<Handoff>> {
+    if let Some(id) = handoff_id {
+        return tx
+            .query_row(
+                "SELECT id, workspace_id, from_agent_id, from_client, to_client_hint, title, goal,
+                        git_branch, git_commit, touched_files, completed_json, remaining_json,
+                        blockers_json, resume_prompt, status, picked_up_by, created_at, picked_up_at
+                 FROM handoffs WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id, id],
+                parse_handoff_row,
+            )
+            .optional()
+            .map_err(map_sql_err);
+    }
+
+    let sql = if open_only_when_latest {
+        "SELECT id, workspace_id, from_agent_id, from_client, to_client_hint, title, goal,
+                git_branch, git_commit, touched_files, completed_json, remaining_json,
+                blockers_json, resume_prompt, status, picked_up_by, created_at, picked_up_at
+         FROM handoffs WHERE workspace_id = ?1 AND status = 'open'
+         ORDER BY created_at DESC LIMIT 1"
+    } else {
+        "SELECT id, workspace_id, from_agent_id, from_client, to_client_hint, title, goal,
+                git_branch, git_commit, touched_files, completed_json, remaining_json,
+                blockers_json, resume_prompt, status, picked_up_by, created_at, picked_up_at
+         FROM handoffs WHERE workspace_id = ?1
+         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
+    };
+
+    tx.query_row(sql, params![workspace_id], parse_handoff_row)
+        .optional()
+        .map_err(map_sql_err)
+}
+
+fn parse_handoff_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Handoff> {
+    let touched_json: String = row.get(9)?;
+    let completed_json: String = row.get(10)?;
+    let remaining_json: String = row.get(11)?;
+    let blockers_json: String = row.get(12)?;
+    let status_str: String = row.get(14)?;
+
+    Ok(Handoff {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        from_agent_id: row.get(2)?,
+        from_client: row.get(3)?,
+        to_client_hint: row.get(4)?,
+        title: row.get(5)?,
+        goal: row.get(6)?,
+        git_branch: row.get(7)?,
+        git_commit: row.get(8)?,
+        touched_files: serde_json::from_str(&touched_json).unwrap_or_default(),
+        completed: serde_json::from_str(&completed_json).unwrap_or_default(),
+        remaining: serde_json::from_str(&remaining_json).unwrap_or_default(),
+        blockers: serde_json::from_str(&blockers_json).unwrap_or_default(),
+        resume_prompt: row.get(13)?,
+        status: HandoffStatus::from_db(&status_str).unwrap_or(HandoffStatus::Open),
+        picked_up_by: row.get(15)?,
+        created_at: row.get(16)?,
+        picked_up_at: row.get(17)?,
+    })
 }
 
 struct ActiveLeaseRow {

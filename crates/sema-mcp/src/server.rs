@@ -1,9 +1,10 @@
 //! Stateless MCP stdio bridge translating JSON-RPC 2.0 tool/resource calls into `sema-daemon` IPC.
 
 use sema_core::ipc::{
-    AcquireJobSlotParams, ClaimFilesParams, IpcPayload, IpcRequest, LogNoteParams,
-    RegisterAgentParams, RegisterServiceParams, ReleaseFilesParams, ReleaseJobSlotParams,
-    StopServiceParams, WorkspaceStatusParams,
+    AcquireJobSlotParams, ClaimFilesParams, CreateHandoffParams, IpcPayload, IpcRequest,
+    LogNoteParams, PickupHandoffParams, RegisterAgentParams, RegisterServiceParams,
+    ReleaseFilesParams, ReleaseJobSlotParams, ShowHandoffParams, StopServiceParams,
+    WorkspaceStatusParams,
 };
 use sema_core::{JobCategory, LeaseMode, Result, SemaError};
 use sema_daemon::DaemonClient;
@@ -217,6 +218,8 @@ impl McpServer {
             "release_job_slot" => self.tool_release_job_slot(args).await,
             "register_service" => self.tool_register_service(args).await,
             "stop_service" => self.tool_stop_service(args).await,
+            "create_handoff" => self.tool_create_handoff(args).await,
+            "pickup_handoff" => self.tool_pickup_handoff(args).await,
             unknown => {
                 return JsonRpcResponse::err(
                     id,
@@ -316,6 +319,33 @@ impl McpServer {
                             }),
                         )
                     }
+                    Ok(other) => JsonRpcResponse::err(
+                        id,
+                        ERR_INTERNAL,
+                        format!("unexpected daemon response: {other:?}"),
+                    ),
+                    Err(err) => JsonRpcResponse::err(id, ERR_INTERNAL, err.to_string()),
+                }
+            }
+            "sema://workspace/handoff/latest" => {
+                match self
+                    .daemon
+                    .send_or_autostart(&IpcRequest::ShowHandoff(ShowHandoffParams {
+                        workspace_path: ws,
+                        handoff_id: None,
+                    }))
+                    .await
+                {
+                    Ok(IpcPayload::ShowHandoff(res)) => JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "contents": [{
+                                "uri": "sema://workspace/handoff/latest",
+                                "mimeType": "text/markdown",
+                                "text": res.markdown
+                            }]
+                        }),
+                    ),
                     Ok(other) => JsonRpcResponse::err(
                         id,
                         ERR_INTERNAL,
@@ -661,6 +691,98 @@ impl McpServer {
         }
     }
 
+    async fn tool_create_handoff(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            title: String,
+            goal: String,
+            #[serde(default)]
+            completed: Vec<String>,
+            #[serde(default)]
+            remaining: Vec<String>,
+            #[serde(default)]
+            blockers: Vec<String>,
+            resume_prompt: String,
+            to_client_hint: Option<String>,
+            #[serde(default)]
+            touched_files: Vec<String>,
+            #[serde(default = "default_true")]
+            release_my_leases: bool,
+            workspace_path: Option<String>,
+        }
+        const fn default_true() -> bool {
+            true
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let agent_id = self.ensure_registered(&ws).await?;
+        let from_client = self
+            .session
+            .client_name
+            .clone()
+            .unwrap_or_else(|| self.default_client_name.clone());
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::CreateHandoff(CreateHandoffParams {
+                agent_id: Some(agent_id),
+                workspace_path: ws,
+                from_client,
+                title: parsed.title,
+                goal: parsed.goal,
+                completed: parsed.completed,
+                remaining: parsed.remaining,
+                blockers: parsed.blockers,
+                resume_prompt: parsed.resume_prompt,
+                to_client_hint: parsed.to_client_hint,
+                touched_files: parsed.touched_files,
+                release_my_leases: parsed.release_my_leases,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::CreateHandoff(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
+    async fn tool_pickup_handoff(&mut self, args: Value) -> Result<Value> {
+        #[derive(Deserialize)]
+        struct Args {
+            handoff_id: Option<String>,
+            #[serde(default = "default_true")]
+            auto_claim_files: bool,
+            workspace_path: Option<String>,
+        }
+        const fn default_true() -> bool {
+            true
+        }
+
+        let parsed: Args = serde_json::from_value(args)?;
+        let ws = self.active_workspace_path(parsed.workspace_path);
+        let agent_id = self.ensure_registered(&ws).await?;
+
+        let payload = self
+            .daemon
+            .send_or_autostart(&IpcRequest::PickupHandoff(PickupHandoffParams {
+                agent_id: Some(agent_id),
+                workspace_path: ws,
+                handoff_id: parsed.handoff_id,
+                auto_claim_files: parsed.auto_claim_files,
+            }))
+            .await?;
+
+        match payload {
+            IpcPayload::PickupHandoff(res) => Ok(serde_json::to_value(res)?),
+            other => Err(SemaError::Protocol(format!(
+                "unexpected daemon payload: {other:?}"
+            ))),
+        }
+    }
+
     fn active_workspace_path(&self, override_path: Option<String>) -> String {
         override_path
             .filter(|s| !s.trim().is_empty())
@@ -816,7 +938,7 @@ mod tests {
         .await?;
         assert_eq!(init2["result"]["serverInfo"]["name"], "sema");
 
-        // 2. Verify tools/list exposes all 9 Phase 1 + Phase 2 tools.
+        // 2. Verify tools/list exposes all 11 Phase 1 + Phase 2 + Phase 3 tools.
         let tools_resp = rpc_call(
             &mut c1_in,
             &mut c1_reader,
@@ -826,7 +948,7 @@ mod tests {
         let tools = tools_resp["result"]["tools"]
             .as_array()
             .ok_or_else(|| SemaError::Protocol("tools/list missing array".to_string()))?;
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 11);
 
         // 3. Client 1 lazily registers & claims `src/auth/**`.
         let claim1_resp = rpc_call(
@@ -1226,6 +1348,105 @@ mod tests {
             saw_warning,
             "expected external edit warning banner for leased src/auth.rs"
         );
+
+        // 7. End-to-end handoff round-trip: Client 1 creates handoff -> releases lease -> Client 2 picks up & inherits lease!
+        let ho_create_resp = rpc_call(
+            &mut c1_in,
+            &mut c1_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_handoff",
+                    "arguments": {
+                        "title": "Finish auth refactor",
+                        "goal": "Complete JWT rotation",
+                        "completed": ["Updated key loader"],
+                        "remaining": ["Add refresh endpoint tests"],
+                        "resume_prompt": "Continue editing src/auth.rs and run cargo test",
+                        "to_client_hint": "claude-code",
+                        "release_my_leases": true
+                    }
+                }
+            }),
+        )
+        .await?;
+        let ho_created = extract_tool_json(&ho_create_resp)?;
+        assert!(ho_created["handoff_id"].as_str().is_some());
+        assert!(ws_root.join(".sema/handoffs/latest.md").exists());
+
+        // Read `sema://workspace/handoff/latest` MCP resource.
+        let ho_res = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "resources/read",
+                "params": { "uri": "sema://workspace/handoff/latest" }
+            }),
+        )
+        .await?;
+        assert!(
+            ho_res["result"]["contents"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Finish auth refactor"))
+        );
+
+        // Client 2 picks up the handoff and automatically inherits the `src/auth.rs` lease!
+        let ho_pickup_resp = rpc_call(
+            &mut c2_in,
+            &mut c2_reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "pickup_handoff",
+                    "arguments": { "auto_claim_files": true }
+                }
+            }),
+        )
+        .await?;
+        let ho_picked = extract_tool_json(&ho_pickup_resp)?;
+        assert_eq!(ho_picked["handoff"]["title"], "Finish auth refactor");
+        assert_eq!(ho_picked["handoff"]["status"], "picked_up");
+        assert!(
+            ho_picked["claimed_files"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v == "src/auth.rs"))
+        );
+
+        // 8. Verify pre-edit hook blocks another agent from editing Client 2's inherited lease!
+        let hook_client = DaemonClient::new(paths.clone());
+        let hook_res = hook_client
+            .send(&IpcRequest::CheckEditHook(
+                sema_core::ipc::CheckEditHookParams {
+                    workspace_path: ws_path.clone(),
+                    file_path: "src/auth.rs".to_string(),
+                    agent_id: None,
+                    client_name: Some("cursor#1".to_string()),
+                    worktree_path: None,
+                    auto_claim: false,
+                },
+            ))
+            .await?;
+        match hook_res {
+            IpcPayload::HookDecision(dec) => {
+                assert!(!dec.allowed);
+                assert!(
+                    dec.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("[sema] BLOCKED"))
+                );
+            }
+            other => {
+                return Err(SemaError::Protocol(format!(
+                    "unexpected hook response: {other:?}"
+                )));
+            }
+        }
 
         drop(c1_in);
         drop(c1_reader);

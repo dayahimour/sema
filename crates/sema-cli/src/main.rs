@@ -1,20 +1,29 @@
 //! Single Pure Rust binary (`sema`) entry point.
 
+mod worktree;
+
 use std::fs::OpenOptions;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use sema_adapters::{
+    ClientKind, InitOptions, detect_installed_clients, init_workspace, parse_hook_stdin,
+};
 use sema_core::ipc::{
-    AcquireJobSlotParams, AcquireJobSlotResult, IpcPayload, IpcRequest, ListLeasesParams,
-    ReleaseJobSlotParams, UnlockLeaseParams, WorkspaceStatusParams,
+    AcquireJobSlotParams, AcquireJobSlotResult, CheckEditHookParams, CheckExecHookParams,
+    CreateHandoffParams, IpcPayload, IpcRequest, ListHandoffsParams, ListLeasesParams,
+    PostEditHookParams, ReleaseJobSlotParams, ShowHandoffParams, UnlockLeaseParams,
+    WorkspaceStatusParams,
 };
 use sema_core::paths::canonicalize_workspace_root;
 use sema_core::{JobCategory, RuntimePaths, SemaConfig};
 use sema_daemon::{DaemonClient, DaemonServer};
 use sema_guard::run_in_process_group;
 use sema_mcp::McpServer;
+use sema_ui::{WebUiConfig, run_tui, run_web_ui};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -36,14 +45,32 @@ enum Commands {
     /// Run the Model Context Protocol (MCP) stdio bridge server for an AI agent.
     Mcp(McpArgs),
 
+    /// Auto-configure project rules (AGENTS.md / CLAUDE.md / Cursor), MCP configs, and hooks.
+    Init(InitArgs),
+
+    /// Ultra-fast (<5ms) pre/post-tool enforcement hook handlers for host agents.
+    Hook(HookArgs),
+
+    /// Execute a heavy build/test command through the Sema resource guard and FIFO semaphore.
+    Run(RunArgs),
+
     /// Show live workspace agents, active file leases, CPU/RAM resources, jobs, and activity.
     Status(StatusArgs),
+
+    /// Create, inspect, list, or copy standardized cross-agent handoff snapshots.
+    Handoff(HandoffArgs),
 
     /// Inspect or manually force-unlock active file leases.
     Lease(LeaseArgs),
 
-    /// Execute a heavy build/test command through the Sema resource guard and FIFO semaphore.
-    Run(RunArgs),
+    /// Launch the embedded local graphical Web UI strictly on 127.0.0.1.
+    Ui(UiArgs),
+
+    /// Launch the interactive Ratatui live terminal dashboard.
+    Top(TopArgs),
+
+    /// Manage optional sibling Git worktrees sharing the same Sema Resource Guard.
+    Worktree(WorktreeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -72,6 +99,93 @@ struct McpArgs {
     client: String,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliClient {
+    Antigravity,
+    ClaudeCode,
+    Cursor,
+    Codex,
+    #[value(name = "opencode")]
+    OpenCode,
+    Windsurf,
+    All,
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Explicit clients to configure (defaults to auto-detected installed clients).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    clients: Vec<CliClient>,
+
+    /// Skip wiring pre/post-tool enforcement hooks in `.claude/settings.json`.
+    #[arg(long)]
+    no_hooks: bool,
+
+    /// Skip creating `.sema.bak` backup copies before modifying existing files.
+    #[arg(long)]
+    no_backup: bool,
+}
+
+#[derive(Debug, Args)]
+struct HookArgs {
+    #[command(subcommand)]
+    action: HookAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum HookAction {
+    /// Block edits to files exclusively leased by another agent (exits 2 when blocked).
+    PreEdit {
+        /// Target file path (or read from hook stdin JSON).
+        #[arg(long)]
+        file: Option<String>,
+
+        /// Workspace directory override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Calling agent/client name.
+        #[arg(long)]
+        client: Option<String>,
+
+        /// Calling agent ID if known.
+        #[arg(long)]
+        agent_id: Option<String>,
+
+        /// Auto-claim a short lease when free and `agent_id` is supplied.
+        #[arg(long)]
+        auto_claim: bool,
+    },
+    /// Defer heavy shell commands when another build is active or CPU/RAM is overloaded.
+    PreExec {
+        /// Shell command string (or read from hook stdin JSON).
+        #[arg(long)]
+        command: Option<String>,
+
+        /// Workspace directory override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Log file modifications automatically into the shared workspace activity feed.
+    PostEdit {
+        /// Modified file path (or read from hook stdin JSON).
+        #[arg(long)]
+        file: Option<String>,
+
+        /// Workspace directory override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+
+        /// Calling client name.
+        #[arg(long, default_value = "claude-code")]
+        client: String,
+    },
+}
+
 #[derive(Debug, Args)]
 struct StatusArgs {
     /// Workspace directory (defaults to current working directory).
@@ -85,6 +199,86 @@ struct StatusArgs {
     /// Emit raw JSON output instead of human-readable tables.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct HandoffArgs {
+    #[command(subcommand)]
+    action: HandoffAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum HandoffAction {
+    /// Create a Git-enriched handoff snapshot and write `.sema/handoffs/latest.md`.
+    Create {
+        /// Short title for the handoff.
+        #[arg(long)]
+        title: String,
+
+        /// Task objective.
+        #[arg(long)]
+        goal: String,
+
+        /// Ready-to-execute prompt for the next agent.
+        #[arg(long)]
+        resume_prompt: String,
+
+        /// Completed steps (repeat flag for multiple items).
+        #[arg(long)]
+        completed: Vec<String>,
+
+        /// Remaining steps (repeat flag for multiple items).
+        #[arg(long)]
+        remaining: Vec<String>,
+
+        /// Blockers or key decisions (repeat flag for multiple items).
+        #[arg(long)]
+        blocker: Vec<String>,
+
+        /// Source client name.
+        #[arg(long, default_value = "cli")]
+        from: String,
+
+        /// Preferred target client hint (e.g. antigravity, claude-code, cursor).
+        #[arg(long)]
+        to: Option<String>,
+
+        /// Workspace directory override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// List open (or all) handoffs in the workspace.
+    List {
+        /// Include already picked-up and archived handoffs.
+        #[arg(long)]
+        all: bool,
+
+        /// Emit raw JSON output.
+        #[arg(long)]
+        json: bool,
+
+        /// Workspace directory override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Render a handoff (or latest open handoff) as Markdown.
+    Show {
+        /// Specific handoff ID (defaults to latest).
+        handoff_id: Option<String>,
+
+        /// Workspace directory override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Copy a handoff's Markdown to the system clipboard (or stdout if unavailable).
+    Copy {
+        /// Specific handoff ID (defaults to latest).
+        handoff_id: Option<String>,
+
+        /// Workspace directory override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -170,6 +364,79 @@ struct RunArgs {
     command: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+struct UiArgs {
+    /// Localhost port on 127.0.0.1 to bind the Web UI server.
+    #[arg(long, default_value_t = 7742)]
+    port: u16,
+
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct TopArgs {
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct WorktreeArgs {
+    #[command(subcommand)]
+    action: WorktreeAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeAction {
+    /// Create a sibling Git worktree on branch `sema/<name>` sharing the same Resource Guard.
+    Create {
+        /// Short task name (e.g. `auth-refactor`).
+        name: String,
+
+        /// Base branch or commit (defaults to HEAD).
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Repository root override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// List active Git worktrees for this repository.
+    List {
+        /// Repository root override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Merge branch `sema/<name>` back into the current branch.
+    Merge {
+        /// Worktree task name.
+        name: String,
+
+        /// Automatically remove the worktree and branch after merging.
+        #[arg(long)]
+        delete: bool,
+
+        /// Repository root override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Remove a managed sibling worktree and delete its branch.
+    Remove {
+        /// Worktree task name.
+        name: String,
+
+        /// Force removal even if the worktree has uncommitted changes.
+        #[arg(long)]
+        force: bool,
+
+        /// Repository root override.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run().await {
@@ -194,20 +461,39 @@ async fn run() -> Result<ExitCode> {
             handle_mcp(args, paths).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Init(args) => {
+            handle_init(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Hook(args) => handle_hook(args, paths).await,
+        Commands::Run(args) => handle_run(args, paths).await,
         Commands::Status(args) => {
             handle_status(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Handoff(args) => {
+            handle_handoff(args, paths).await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Lease(args) => {
             handle_lease(args, paths).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Run(args) => handle_run(args, paths).await,
+        Commands::Ui(args) => {
+            handle_ui(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Top(args) => {
+            handle_top(args, paths).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Worktree(args) => {
+            handle_worktree(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
-/// Initializes structured tracing strictly to the daemon log file (or stderr),
-/// guaranteeing zero log pollution on stdout (essential for `sema mcp`).
 fn init_logging(paths: &RuntimePaths, to_file_only: bool) {
     let filter = EnvFilter::try_from_env("SEMA_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -230,6 +516,385 @@ fn init_logging(paths: &RuntimePaths, to_file_only: bool) {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+fn resolve_workspace_arg(workspace: Option<PathBuf>) -> Result<PathBuf> {
+    let dir = match workspace {
+        Some(p) => p,
+        None => std::env::current_dir().context("failed to determine current directory")?,
+    };
+    Ok(canonicalize_workspace_root(&dir)?)
+}
+
+fn handle_init(args: InitArgs) -> Result<()> {
+    let root = resolve_workspace_arg(args.workspace)?;
+    let clients = if args.clients.is_empty() {
+        detect_installed_clients()
+    } else if args.clients.iter().any(|c| matches!(c, CliClient::All)) {
+        ClientKind::all()
+    } else {
+        args.clients
+            .into_iter()
+            .filter_map(|c| match c {
+                CliClient::Antigravity => Some(ClientKind::Antigravity),
+                CliClient::ClaudeCode => Some(ClientKind::ClaudeCode),
+                CliClient::Cursor => Some(ClientKind::Cursor),
+                CliClient::Codex => Some(ClientKind::Codex),
+                CliClient::OpenCode => Some(ClientKind::OpenCode),
+                CliClient::Windsurf => Some(ClientKind::Windsurf),
+                CliClient::All => None,
+            })
+            .collect()
+    };
+
+    let opts = InitOptions {
+        clients: clients.clone(),
+        install_hooks: !args.no_hooks,
+        create_backups: !args.no_backup,
+    };
+
+    let report = init_workspace(&root, &opts).context("failed to initialize Sema in workspace")?;
+    let client_names: Vec<&str> = clients.iter().map(|c| c.as_str()).collect();
+    println!("Initialized Sema in {}", root.display());
+    println!("Clients configured: {}", client_names.join(", "));
+    for p in &report.created {
+        println!("  + created   {}", p.display());
+    }
+    for p in &report.updated {
+        println!("  ~ updated   {}", p.display());
+    }
+    for p in &report.backups {
+        println!("  * backup    {}", p.display());
+    }
+    for p in &report.unchanged {
+        println!("  = unchanged {}", p.display());
+    }
+    Ok(())
+}
+
+fn read_piped_stdin() -> String {
+    if std::io::stdin().is_terminal() {
+        return String::new();
+    }
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut buf);
+    buf
+}
+
+async fn handle_hook(args: HookArgs, paths: RuntimePaths) -> Result<ExitCode> {
+    let client = DaemonClient::new(paths);
+    let stdin_raw = read_piped_stdin();
+    let parsed = parse_hook_stdin(&stdin_raw);
+
+    match args.action {
+        HookAction::PreEdit {
+            file,
+            workspace,
+            client: client_arg,
+            agent_id,
+            auto_claim,
+        } => {
+            let Some(file_path) = file.or(parsed.file_path) else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let ws_path = match workspace.or_else(|| parsed.cwd.map(PathBuf::from)) {
+                Some(p) => canonicalize_workspace_root(&p)?,
+                None => resolve_workspace_arg(None)?,
+            };
+
+            let req = IpcRequest::CheckEditHook(CheckEditHookParams {
+                workspace_path: ws_path.to_string_lossy().to_string(),
+                file_path,
+                agent_id,
+                client_name: client_arg.or(parsed.client_name),
+                worktree_path: None,
+                auto_claim,
+            });
+
+            // Fail-open if daemon is not running so hooks never hang or break editing.
+            match client.send(&req).await {
+                Ok(IpcPayload::HookDecision(dec)) if !dec.allowed => {
+                    if let Some(msg) = dec.message {
+                        eprintln!("{msg}");
+                    }
+                    Ok(ExitCode::from(2))
+                }
+                _ => Ok(ExitCode::SUCCESS),
+            }
+        }
+        HookAction::PreExec { command, workspace } => {
+            let Some(cmd) = command.or(parsed.command) else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let ws_path = match workspace.or_else(|| parsed.cwd.map(PathBuf::from)) {
+                Some(p) => canonicalize_workspace_root(&p)?,
+                None => resolve_workspace_arg(None)?,
+            };
+
+            let req = IpcRequest::CheckExecHook(CheckExecHookParams {
+                workspace_path: ws_path.to_string_lossy().to_string(),
+                command: cmd,
+            });
+
+            match client.send(&req).await {
+                Ok(IpcPayload::HookDecision(dec)) if !dec.allowed => {
+                    if let Some(msg) = dec.message {
+                        eprintln!("{msg}");
+                    }
+                    Ok(ExitCode::from(2))
+                }
+                _ => Ok(ExitCode::SUCCESS),
+            }
+        }
+        HookAction::PostEdit {
+            file,
+            workspace,
+            client: client_name,
+        } => {
+            let Some(file_path) = file.or(parsed.file_path) else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            let ws_path = match workspace.or_else(|| parsed.cwd.map(PathBuf::from)) {
+                Some(p) => canonicalize_workspace_root(&p)?,
+                None => resolve_workspace_arg(None)?,
+            };
+
+            let req = IpcRequest::PostEditHook(PostEditHookParams {
+                workspace_path: ws_path.to_string_lossy().to_string(),
+                file_path,
+                client_name: parsed.client_name.unwrap_or(client_name),
+            });
+            let _ = client.send(&req).await;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+async fn handle_handoff(args: HandoffArgs, paths: RuntimePaths) -> Result<()> {
+    let client = DaemonClient::new(paths);
+
+    match args.action {
+        HandoffAction::Create {
+            title,
+            goal,
+            resume_prompt,
+            completed,
+            remaining,
+            blocker,
+            from,
+            to,
+            workspace,
+        } => {
+            let root = resolve_workspace_arg(workspace)?;
+            let payload = client
+                .send_or_autostart(&IpcRequest::CreateHandoff(CreateHandoffParams {
+                    agent_id: None,
+                    workspace_path: root.to_string_lossy().to_string(),
+                    from_client: from,
+                    title,
+                    goal,
+                    completed,
+                    remaining,
+                    blockers: blocker,
+                    resume_prompt,
+                    to_client_hint: to,
+                    touched_files: Vec::new(),
+                    release_my_leases: false,
+                }))
+                .await
+                .context("failed to create handoff")?;
+
+            let IpcPayload::CreateHandoff(res) = payload else {
+                bail!("unexpected response payload from daemon");
+            };
+
+            println!("Created handoff: {}", res.handoff_id);
+            if let Some(branch) = res.git_branch {
+                let sha = res.git_commit.as_deref().unwrap_or("unknown");
+                println!("  git:      {branch} @ {sha}");
+            }
+            println!("  markdown: {}", res.markdown_path);
+            println!("  files:    {}", res.touched_files.len());
+            Ok(())
+        }
+        HandoffAction::List {
+            all,
+            json,
+            workspace,
+        } => {
+            let root = resolve_workspace_arg(workspace)?;
+            let payload = client
+                .send_or_autostart(&IpcRequest::ListHandoffs(ListHandoffsParams {
+                    workspace_path: root.to_string_lossy().to_string(),
+                    include_all: all,
+                }))
+                .await
+                .context("failed to list handoffs")?;
+
+            let IpcPayload::ListHandoffs(res) = payload else {
+                bail!("unexpected response payload from daemon");
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+
+            if res.handoffs.is_empty() {
+                println!("No handoffs found.");
+            } else {
+                for h in &res.handoffs {
+                    println!(
+                        "{}  [{:<9}]  from={:<14}  {}  — {}",
+                        h.id,
+                        h.status.as_str(),
+                        h.from_client,
+                        h.title,
+                        h.goal
+                    );
+                }
+            }
+            Ok(())
+        }
+        HandoffAction::Show {
+            handoff_id,
+            workspace,
+        } => {
+            let root = resolve_workspace_arg(workspace)?;
+            let payload = client
+                .send_or_autostart(&IpcRequest::ShowHandoff(ShowHandoffParams {
+                    workspace_path: root.to_string_lossy().to_string(),
+                    handoff_id,
+                }))
+                .await
+                .context("failed to load handoff")?;
+
+            let IpcPayload::ShowHandoff(res) = payload else {
+                bail!("unexpected response payload from daemon");
+            };
+            print!("{}", res.markdown);
+            Ok(())
+        }
+        HandoffAction::Copy {
+            handoff_id,
+            workspace,
+        } => {
+            let root = resolve_workspace_arg(workspace)?;
+            let payload = client
+                .send_or_autostart(&IpcRequest::ShowHandoff(ShowHandoffParams {
+                    workspace_path: root.to_string_lossy().to_string(),
+                    handoff_id,
+                }))
+                .await
+                .context("failed to load handoff")?;
+
+            let IpcPayload::ShowHandoff(res) = payload else {
+                bail!("unexpected response payload from daemon");
+            };
+
+            if copy_to_clipboard(&res.markdown) {
+                println!("Copied handoff {} to clipboard.", res.handoff.id);
+            } else {
+                print!("{}", res.markdown);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("pbcopy", &[]),
+    ];
+
+    for &(bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn handle_ui(args: UiArgs, paths: RuntimePaths) -> Result<()> {
+    let root = resolve_workspace_arg(args.workspace)?;
+    let client = DaemonClient::new(paths);
+    run_web_ui(
+        client,
+        WebUiConfig {
+            port: args.port,
+            workspace_path: root.to_string_lossy().to_string(),
+        },
+    )
+    .await
+    .context("web UI exited with error")
+}
+
+async fn handle_top(args: TopArgs, paths: RuntimePaths) -> Result<()> {
+    let root = resolve_workspace_arg(args.workspace)?;
+    let client = DaemonClient::new(paths);
+    run_tui(client, root.to_string_lossy().to_string())
+        .await
+        .context("terminal UI exited with error")
+}
+
+fn handle_worktree(args: WorktreeArgs) -> Result<()> {
+    match args.action {
+        WorktreeAction::Create {
+            name,
+            base,
+            workspace,
+        } => {
+            let root = resolve_workspace_arg(workspace)?;
+            let wt_dir = worktree::create_worktree(&root, &name, base.as_deref())?;
+            println!("Created isolated Git worktree: {}", wt_dir.display());
+            println!("Branch: sema/{name}");
+            println!(
+                "Tip: Pass worktree_path=\"{}\" in register_agent; file leases are isolated per worktree while Resource Guard stays shared.",
+                wt_dir.display()
+            );
+            Ok(())
+        }
+        WorktreeAction::List { workspace } => {
+            let root = resolve_workspace_arg(workspace)?;
+            let out = worktree::list_worktrees(&root)?;
+            print!("{out}");
+            Ok(())
+        }
+        WorktreeAction::Merge {
+            name,
+            delete,
+            workspace,
+        } => {
+            let root = resolve_workspace_arg(workspace)?;
+            worktree::merge_worktree(&root, &name, delete)?;
+            println!("Merged branch sema/{name} into current branch.");
+            Ok(())
+        }
+        WorktreeAction::Remove {
+            name,
+            force,
+            workspace,
+        } => {
+            let root = resolve_workspace_arg(workspace)?;
+            worktree::remove_worktree(&root, &name, force)?;
+            println!("Removed worktree '{name}'.");
+            Ok(())
+        }
+    }
 }
 
 async fn handle_daemon(args: DaemonArgs, paths: RuntimePaths) -> Result<()> {
@@ -304,15 +969,9 @@ async fn handle_daemon(args: DaemonArgs, paths: RuntimePaths) -> Result<()> {
 }
 
 async fn handle_mcp(args: McpArgs, paths: RuntimePaths) -> Result<()> {
-    // CRITICAL MCP RULE: never write logs to stdout.
     init_logging(&paths, true);
 
-    let ws_dir = match args.workspace {
-        Some(p) => p,
-        None => std::env::current_dir().context("failed to determine current directory")?,
-    };
-    let canonical = canonicalize_workspace_root(&ws_dir)
-        .context("failed to resolve workspace root for MCP session")?;
+    let canonical = resolve_workspace_arg(args.workspace)?;
     let client = DaemonClient::new(paths);
 
     let mut server = McpServer::new(client, canonical.to_string_lossy().to_string(), args.client);
@@ -381,7 +1040,6 @@ async fn handle_run(args: RunArgs, paths: RuntimePaths) -> Result<ExitCode> {
         Err(_) => (Some(1), false),
     };
 
-    // Always release the heavy job slot even if spawning or execution failed.
     let _ = client
         .send(&IpcRequest::ReleaseJobSlot(ReleaseJobSlotParams {
             job_id,
@@ -396,11 +1054,7 @@ async fn handle_run(args: RunArgs, paths: RuntimePaths) -> Result<ExitCode> {
 }
 
 async fn handle_status(args: StatusArgs, paths: RuntimePaths) -> Result<()> {
-    let ws_dir = match args.workspace {
-        Some(p) => p,
-        None => std::env::current_dir().context("failed to determine current directory")?,
-    };
-    let canonical = canonicalize_workspace_root(&ws_dir)?;
+    let canonical = resolve_workspace_arg(args.workspace)?;
     let client = DaemonClient::new(paths);
 
     let payload = client
@@ -497,6 +1151,17 @@ async fn handle_status(args: StatusArgs, paths: RuntimePaths) -> Result<()> {
         }
     }
 
+    if !status.open_handoffs.is_empty() {
+        println!();
+        println!("Open Handoffs ({}):", status.open_handoffs.len());
+        for ho in &status.open_handoffs {
+            println!(
+                "  - {} | from: {:<14} | {}s ago | {}",
+                ho.id, ho.from_client, ho.created_secs_ago, ho.title
+            );
+        }
+    }
+
     if !status.running_jobs.is_empty() {
         println!();
         println!("Running Heavy Jobs ({}):", status.running_jobs.len());
@@ -553,12 +1218,8 @@ async fn handle_lease(args: LeaseArgs, paths: RuntimePaths) -> Result<()> {
             let workspace_path = if all {
                 None
             } else {
-                let dir = match workspace {
-                    Some(p) => p,
-                    None => std::env::current_dir()?,
-                };
                 Some(
-                    canonicalize_workspace_root(&dir)?
+                    resolve_workspace_arg(workspace)?
                         .to_string_lossy()
                         .to_string(),
                 )
@@ -608,12 +1269,8 @@ async fn handle_lease(args: LeaseArgs, paths: RuntimePaths) -> Result<()> {
             let workspace_path = if lease_id.is_some() {
                 None
             } else {
-                let dir = match workspace {
-                    Some(p) => p,
-                    None => std::env::current_dir()?,
-                };
                 Some(
-                    canonicalize_workspace_root(&dir)?
+                    resolve_workspace_arg(workspace)?
                         .to_string_lossy()
                         .to_string(),
                 )

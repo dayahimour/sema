@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Sema Control Plane</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #131926;
+    --panel-2: #182032;
+    --border: #253047;
+    --text: #e6edf7;
+    --muted: #8b9bb8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a78bfa;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at top right, #15213a 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 20px 24px 40px;
+    line-height: 1.45;
+  }
+  .container { max-width: 1320px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 10px;
+    background: linear-gradient(135deg, #38bdf8, #6366f1);
+    display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #08101c;
+    box-shadow: 0 4px 18px rgba(56, 189, 248, 0.3);
+  }
+  .brand h1 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+  .workspace-path { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, monospace; }
+  .header-actions { display: flex; align-items: center; gap: 10px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--border);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.offline { background: var(--red); box-shadow: 0 0 8px var(--red); }
+
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    padding: 7px 13px; border-radius: 9px; font-size: 12.5px; font-weight: 600; transition: all 0.15s ease;
+  }
+  button:hover { border-color: var(--accent); background: #1e2940; }
+  button.primary { background: linear-gradient(135deg, #0ea5e9, #6366f1); border: none; color: #fff; }
+  button.primary:hover { filter: brightness(1.1); }
+  button.danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; background: rgba(239, 68, 68, 0.1); }
+  button.danger:hover { background: rgba(239, 68, 68, 0.22); border-color: var(--red); }
+
+  .warnings {
+    margin-bottom: 18px; display: none; flex-direction: column; gap: 8px;
+  }
+  .warning-item {
+    background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.5);
+    color: #fecaca; padding: 11px 14px; border-radius: 10px; font-size: 13px; font-weight: 500;
+  }
+
+  .metrics {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 18px;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 18px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.2);
+  }
+  .metric-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .metric-value { font-size: 26px; font-weight: 700; margin: 6px 0 8px; font-variant-numeric: tabular-nums; }
+  .metric-sub { font-size: 12px; color: var(--muted); }
+  .bar { height: 7px; background: #0c121e; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  .bar-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; transition: width 0.35s ease; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .panel-header {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; gap: 10px;
+  }
+  .panel-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .count-badge {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--accent);
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+  td { padding: 10px 6px; border-bottom: 1px solid rgba(37, 48, 71, 0.55); vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; background: #0c121e; padding: 2px 6px; border-radius: 6px; color: #bae6fd; }
+  .empty { color: var(--muted); font-size: 13px; padding: 14px 4px; text-align: center; }
+
+  .chip {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase;
+  }
+  .chip.exclusive { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+  .chip.shared { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+  .chip.claim { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+  .chip.release, .chip.edit_summary { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+  .chip.conflict { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+  .chip.job_start, .chip.job_end { background: rgba(167, 139, 250, 0.18); color: #c4b5fd; }
+  .chip.handoff { background: rgba(245, 158, 11, 0.2); color: #fde68a; }
+  .chip.note { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+
+  .note-form { display: flex; gap: 8px; margin-bottom: 12px; }
+  input, textarea {
+    width: 100%; background: #0c121e; border: 1px solid var(--border); color: var(--text);
+    border-radius: 9px; padding: 8px 11px; font-size: 13px; font-family: inherit;
+  }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+
+  .handoff-card {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 11px;
+    padding: 12px 14px; margin-bottom: 10px;
+  }
+  .handoff-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .handoff-title { font-weight: 700; font-size: 14px; }
+  .handoff-meta { font-size: 12px; color: var(--muted); }
+
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 16px; padding: 22px; width: min(540px, 92vw); margin: auto;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  }
+  dialog::backdrop { background: rgba(4, 8, 16, 0.72); backdrop-filter: blur(4px); }
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; background: #1e293b; border: 1px solid var(--accent);
+    color: var(--text); padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease; box-shadow: 0 8px 28px rgba(0,0,0,0.4);
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <div class="logo">S</div>
+      <div>
+        <h1>Sema Control Plane</h1>
+        <div class="workspace-path" id="wsPath">Connecting...</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <div class="pill"><span class="dot" id="connDot"></span><span id="connLabel">Live</span></div>
+      <button class="primary" onclick="openHandoffModal()">+ Create Handoff</button>
+      <button onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <div class="warnings" id="warningsBox"></div>
+
+  <section class="metrics">
+    <div class="card">
+      <div class="metric-label">CPU Load</div>
+      <div class="metric-value" id="cpuVal">--%</div>
+      <div class="metric-sub" id="loadSub">Load avg: --</div>
+      <div class="bar"><div class="bar-fill" id="cpuBar"></div></div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Memory (RAM)</div>
+      <div class="metric-value" id="ramVal">-- MiB</div>
+      <div class="metric-sub" id="ramSub">Free: -- MiB | Swap: --</div>
+      <div class="bar"><div class="bar-fill" id="ramBar"></div></div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Heavy Build Slots</div>
+      <div class="metric-value" id="slotsVal">0 / 1</div>
+      <div class="metric-sub" id="slotsSub">Checking guard policy...</div>
+      <div class="bar"><div class="bar-fill" id="slotsBar"></div></div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Active Coordination</div>
+      <div class="metric-value" id="coordVal">0 agents</div>
+      <div class="metric-sub" id="coordSub">0 active leases | 0 open handoffs</div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="panel-header">
+        <div class="panel-title">Active Agents <span class="count-badge" id="agentsCount">0</span></div>
+      </div>
+      <div id="agentsTable"></div>
+    </div>
+
+    <div class="card">
+      <div class="panel-header">
+        <div class="panel-title">Active File Leases <span class="count-badge" id="leasesCount">0</span></div>
+        <button class="danger" onclick="unlockAllLeases()">Unlock All</button>
+      </div>
+      <div id="leasesTable"></div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="panel-header">
+        <div class="panel-title">Heavy Jobs & Active Services <span class="count-badge" id="jobsCount">0</span></div>
+      </div>
+      <div id="jobsPanel"></div>
+    </div>
+
+    <div class="card">
+      <div class="panel-header">
+        <div class="panel-title">Handoffs <span class="count-badge" id="handoffsCount">0</span></div>
+      </div>
+      <div id="handoffsPanel"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="panel-header">
+      <div class="panel-title">Live Activity Feed <span class="count-badge" id="activityCount">0</span></div>
+    </div>
+    <form class="note-form" onsubmit="submitNote(event)">
+      <input id="noteInput" type="text" placeholder="Post a coordination note visible to all connected AI agents..." required />
+      <button type="submit" class="primary">Send Note</button>
+    </form>
+    <div id="activityTable"></div>
+  </section>
+</div>
+
+<dialog id="handoffDialog">
+  <h2 style="margin-bottom: 14px; font-size: 17px;">Create Cross-Agent Handoff</h2>
+  <form onsubmit="submitHandoff(event)">
+    <div class="field">
+      <label>Title</label>
+      <input id="hoTitle" required placeholder="e.g. Finish OAuth PKCE verification" />
+    </div>
+    <div class="field">
+      <label>Goal</label>
+      <input id="hoGoal" required placeholder="What needs to be accomplished?" />
+    </div>
+    <div class="field">
+      <label>Completed (one item per line)</label>
+      <textarea id="hoCompleted" rows="2" placeholder="Added verifier generator"></textarea>
+    </div>
+    <div class="field">
+      <label>Remaining Steps (one item per line)</label>
+      <textarea id="hoRemaining" rows="2" placeholder="Add integration tests"></textarea>
+    </div>
+    <div class="field">
+      <label>Resume Prompt (instruction for next AI agent)</label>
+      <textarea id="hoResume" rows="3" required placeholder="Continue implementing PKCE verification in src/oauth.rs..."></textarea>
+    </div>
+    <div class="field">
+      <label>Target Client Hint (optional)</label>
+      <input id="hoTarget" placeholder="antigravity | claude-code | cursor | codex" />
+    </div>
+    <div class="dialog-actions">
+      <button type="button" onclick="document.getElementById('handoffDialog').close()">Cancel</button>
+      <button type="submit" class="primary">Save Handoff</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function barColor(pct) {
+  if (pct >= 85) return 'var(--red)';
+  if (pct >= 65) return 'var(--amber)';
+  return 'var(--accent)';
+}
+
+function renderStatus(s) {
+  if (!s || s.error) return;
+  document.getElementById('wsPath').textContent = `${s.workspace_root} (${s.workspace_id})`;
+
+  const warnBox = document.getElementById('warningsBox');
+  if (s.warnings && s.warnings.length > 0) {
+    warnBox.style.display = 'flex';
+    warnBox.innerHTML = s.warnings.map(w => `<div class="warning-item">⚠ ${esc(w)}</div>`).join('');
+  } else {
+    warnBox.style.display = 'none';
+  }
+
+  const r = s.resources || {};
+  const cpu = Number(r.cpu_percent || 0);
+  document.getElementById('cpuVal').textContent = `${cpu.toFixed(1)}%`;
+  document.getElementById('loadSub').textContent = `Load avg (1m): ${Number(r.load_avg_1m || 0).toFixed(2)}`;
+  const cpuBar = document.getElementById('cpuBar');
+  cpuBar.style.width = `${Math.min(100, cpu)}%`;
+  cpuBar.style.background = barColor(cpu);
+
+  const ramUsed = Number(r.ram_used_mb || 0);
+  const ramFree = Number(r.ram_free_mb || 0);
+  const ramTotal = ramUsed + ramFree;
+  const ramPct = ramTotal > 0 ? (ramUsed / ramTotal) * 100 : 0;
+  document.getElementById('ramVal').textContent = `${ramUsed} MiB`;
+  document.getElementById('ramSub').textContent = `Free: ${ramFree} MiB | Swap: ${r.swap_used_mb || 0}/${r.swap_total_mb || 0} MiB`;
+  const ramBar = document.getElementById('ramBar');
+  ramBar.style.width = `${Math.min(100, ramPct)}%`;
+  ramBar.style.background = barColor(ramPct);
+
+  const slotsUsed = r.heavy_slots_used || 0;
+  const slotsMax = r.heavy_slots_max || 1;
+  document.getElementById('slotsVal').textContent = `${slotsUsed} / ${slotsMax}`;
+  document.getElementById('slotsSub').textContent = r.can_run_heavy_job ? 'Ready for heavy builds' : 'Guard throttling active';
+  const slotsBar = document.getElementById('slotsBar');
+  slotsBar.style.width = `${Math.min(100, (slotsUsed / Math.max(1, slotsMax)) * 100)}%`;
+  slotsBar.style.background = r.can_run_heavy_job ? 'var(--green)' : 'var(--amber)';
+
+  const agents = s.agents || [];
+  const leases = s.active_leases || [];
+  const openHo = s.open_handoffs || [];
+  document.getElementById('coordVal').textContent = `${agents.length} agent${agents.length === 1 ? '' : 's'}`;
+  document.getElementById('coordSub').textContent = `${leases.length} active lease(s) | ${openHo.length} open handoff(s)`;
+
+  // Agents table
+  document.getElementById('agentsCount').textContent = agents.length;
+  document.getElementById('agentsTable').innerHTML = agents.length === 0
+    ? '<div class="empty">No active agents connected.</div>'
+    : `<table><thead><tr><th>Agent</th><th>Task</th><th>Leases</th><th>Seen</th></tr></thead><tbody>` +
+      agents.map(a => `<tr>
+        <td><strong>${esc(a.display_name)}</strong>${a.worktree_path ? `<div class="workspace-path">wt: ${esc(a.worktree_path)}</div>` : ''}</td>
+        <td>${esc(a.task || '—')}</td>
+        <td>${(a.leased_paths || []).map(p => `<code>${esc(p)}</code>`).join(' ') || '—'}</td>
+        <td>${a.last_seen_secs_ago}s</td>
+      </tr>`).join('') + `</tbody></table>`;
+
+  // Leases table
+  document.getElementById('leasesCount').textContent = leases.length;
+  document.getElementById('leasesTable').innerHTML = leases.length === 0
+    ? '<div class="empty">No active file leases.</div>'
+    : `<table><thead><tr><th>Pattern</th><th>Owner</th><th>Mode</th><th>TTL</th><th></th></tr></thead><tbody>` +
+      leases.map(l => `<tr>
+        <td><code>${esc(l.path_pattern)}</code><div class="workspace-path">${esc(l.intent)}</div></td>
+        <td>${esc(l.owner)}</td>
+        <td><span class="chip ${esc(l.mode)}">${esc(l.mode)}</span></td>
+        <td>${l.expires_in_secs}s</td>
+        <td><button class="danger" onclick="unlockLease('${esc(l.id)}')">Unlock</button></td>
+      </tr>`).join('') + `</tbody></table>`;
+
+  // Jobs & Services
+  const jobs = s.running_jobs || [];
+  const svcs = s.active_services || [];
+  const untracked = r.untracked_heavy_processes || [];
+  document.getElementById('jobsCount').textContent = jobs.length + svcs.length;
+  let jobsHtml = '';
+  if (jobs.length > 0) {
+    jobsHtml += `<table><thead><tr><th>Heavy Job</th><th>Owner</th><th>Running</th></tr></thead><tbody>` +
+      jobs.map(j => `<tr><td><code>${esc(j.command)}</code></td><td>${esc(j.owner)}</td><td>${j.running_secs}s</td></tr>`).join('') +
+      `</tbody></table>`;
+  }
+  if (svcs.length > 0) {
+    jobsHtml += `<table style="margin-top:8px"><thead><tr><th>Service</th><th>Owner</th><th>Ports</th></tr></thead><tbody>` +
+      svcs.map(v => `<tr><td><code>${esc(v.command)}</code></td><td>${esc(v.owner)}</td><td>${(v.ports || []).map(p => `<code>:${p}</code>`).join(' ')}</td></tr>`).join('') +
+      `</tbody></table>`;
+  }
+  if (untracked.length > 0) {
+    jobsHtml += `<div style="margin-top:10px; font-size:12px; color:var(--amber)">Untracked heavy OS processes detected: ` +
+      untracked.map(p => `<code>pid ${p.pid}: ${esc(p.name)} (${p.cpu_percent}% CPU)</code>`).join(' ') + `</div>`;
+  }
+  document.getElementById('jobsPanel').innerHTML = jobsHtml || '<div class="empty">No running heavy jobs or registered dev servers.</div>';
+
+  // Activity table
+  const act = s.recent_activity || [];
+  document.getElementById('activityCount').textContent = act.length;
+  document.getElementById('activityTable').innerHTML = act.length === 0
+    ? '<div class="empty">No coordination activity yet.</div>'
+    : `<table><thead><tr><th>Type</th><th>Actor</th><th>Summary</th><th>Paths</th></tr></thead><tbody>` +
+      act.map(e => `<tr>
+        <td><span class="chip ${esc(e.event_type)}">${esc(e.event_type)}</span></td>
+        <td><strong>${esc(e.client_name)}</strong></td>
+        <td>${esc(e.summary)}</td>
+        <td>${(e.paths || []).map(p => `<code>${esc(p)}</code>`).join(' ') || '—'}</td>
+      </tr>`).join('') + `</tbody></table>`;
+}
+
+async function fetchHandoffs() {
+  try {
+    const res = await fetch('/api/handoffs');
+    const data = await res.json();
+    const list = data.handoffs || [];
+    document.getElementById('handoffsCount').textContent = list.length;
+    document.getElementById('handoffsPanel').innerHTML = list.length === 0
+      ? '<div class="empty">No handoffs yet. Create one before switching AI tools.</div>'
+      : list.slice(0, 6).map(h => `
+        <div class="handoff-card">
+          <div class="handoff-top">
+            <span class="handoff-title">${esc(h.title)}</span>
+            <button onclick="copyHandoff('${esc(h.id)}')">Copy Markdown</button>
+          </div>
+          <div class="handoff-meta">
+            From <strong>${esc(h.from_client)}</strong>${h.to_client_hint ? ` → <strong>${esc(h.to_client_hint)}</strong>` : ''}
+            | Status: <code>${esc(h.status)}</code>
+            ${h.git_branch ? `| Git: <code>${esc(h.git_branch)}</code>` : ''}
+          </div>
+          <div style="font-size:12.5px; margin-top:6px; color:#cbd5e1;">${esc(h.goal)}</div>
+        </div>
+      `).join('');
+  } catch (e) {}
+}
+
+async function copyHandoff(id) {
+  const res = await fetch(`/api/handoffs/${encodeURIComponent(id)}`);
+  const data = await res.json();
+  if (data.markdown) {
+    await navigator.clipboard.writeText(data.markdown);
+    showToast('Copied handoff Markdown to clipboard!');
+  }
+}
+
+async function unlockLease(id) {
+  await fetch('/api/leases/unlock', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ lease_id: id })
+  });
+  showToast('Lease unlocked');
+  refreshAll();
+}
+
+async function unlockAllLeases() {
+  await fetch('/api/leases/unlock', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ force_all: true })
+  });
+  showToast('Unlocked all leases in workspace');
+  refreshAll();
+}
+
+async function submitNote(ev) {
+  ev.preventDefault();
+  const input = document.getElementById('noteInput');
+  const summary = input.value.trim();
+  if (!summary) return;
+  await fetch('/api/notes', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ summary })
+  });
+  input.value = '';
+  showToast('Note posted to activity feed');
+  refreshAll();
+}
+
+function openHandoffModal() {
+  document.getElementById('handoffDialog').showModal();
+}
+
+async function submitHandoff(ev) {
+  ev.preventDefault();
+  const lines = (id) => document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
+  const body = {
+    title: document.getElementById('hoTitle').value.trim(),
+    goal: document.getElementById('hoGoal').value.trim(),
+    completed: lines('hoCompleted'),
+    remaining: lines('hoRemaining'),
+    blockers: [],
+    resume_prompt: document.getElementById('hoResume').value.trim(),
+    to_client_hint: document.getElementById('hoTarget').value.trim() || null
+  };
+  await fetch('/api/handoffs', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  document.getElementById('handoffDialog').close();
+  showToast('Handoff saved & exported to .sema/handoffs/latest.md');
+  refreshAll();
+}
+
+async function refreshAll() {
+  try {
+    const res = await fetch('/api/status');
+    renderStatus(await res.json());
+  } catch (e) {}
+  fetchHandoffs();
+}
+
+function connectSse() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('status', (ev) => {
+    document.getElementById('connDot').classList.remove('offline');
+    document.getElementById('connLabel').textContent = 'Live SSE';
+    renderStatus(JSON.parse(ev.data));
+  });
+  es.onerror = () => {
+    document.getElementById('connDot').classList.add('offline');
+    document.getElementById('connLabel').textContent = 'Reconnecting...';
+  };
+}
+
+refreshAll();
+connectSse();
+setInterval(fetchHandoffs, 5000);
+</script>
+</body>
+</html>

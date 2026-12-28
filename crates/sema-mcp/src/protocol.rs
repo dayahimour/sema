@@ -314,6 +314,81 @@ pub fn tools_list_value() -> Value {
                     },
                     "required": ["service_id"]
                 }
+            },
+            {
+                "name": "create_handoff",
+                "description": "Captures a Git-enriched structured handoff snapshot and writes .sema/handoffs/latest.md so another coding agent can seamlessly continue the task.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short title for the handoff." },
+                        "goal": { "type": "string", "description": "Overall task objective." },
+                        "completed": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "default": [],
+                            "description": "Completed milestones or edits."
+                        },
+                        "remaining": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "default": [],
+                            "description": "Remaining steps for the next agent."
+                        },
+                        "blockers": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "default": [],
+                            "description": "Important errors, constraints, or decisions."
+                        },
+                        "resume_prompt": {
+                            "type": "string",
+                            "description": "Ready-to-execute instruction for the next agent."
+                        },
+                        "to_client_hint": {
+                            "type": ["string", "null"],
+                            "description": "Optional preferred target agent (e.g. antigravity, claude-code, cursor)."
+                        },
+                        "touched_files": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "default": [],
+                            "description": "Additional workspace-relative paths touched."
+                        },
+                        "release_my_leases": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Release this agent's active file leases upon creating the handoff."
+                        },
+                        "workspace_path": {
+                            "type": "string",
+                            "description": "Optional workspace path override."
+                        }
+                    },
+                    "required": ["title", "goal", "resume_prompt"]
+                }
+            },
+            {
+                "name": "pickup_handoff",
+                "description": "Retrieves the latest open handoff (or a specific handoff_id), marks it picked up by this agent, and optionally claims its touched files automatically.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "handoff_id": {
+                            "type": ["string", "null"],
+                            "description": "Optional handoff ID; defaults to latest open handoff."
+                        },
+                        "auto_claim_files": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Automatically acquire exclusive leases on non-conflicting touched files."
+                        },
+                        "workspace_path": {
+                            "type": "string",
+                            "description": "Optional workspace path override."
+                        }
+                    }
+                }
             }
         ]
     })
@@ -335,6 +410,12 @@ pub fn resources_list_value() -> Value {
                 "name": "Workspace Activity Feed",
                 "description": "Last 50 coordination events across all agents in this workspace.",
                 "mimeType": "application/json"
+            },
+            {
+                "uri": "sema://workspace/handoff/latest",
+                "name": "Latest Handoff",
+                "description": "Latest open handoff snapshot rendered as ready-to-paste Markdown.",
+                "mimeType": "text/markdown"
             },
             {
                 "uri": "sema://system/resources",

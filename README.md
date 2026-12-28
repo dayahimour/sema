@@ -66,6 +66,50 @@ Without a local control plane, parallel agents collide:
 
 ---
 
+## Quick Start
+
+### Build & Install from Source (Pure Rust)
+```bash
+cargo install --path crates/sema-cli
+```
+
+### Initialize Any Repository
+```bash
+# Auto-configures AGENTS.md, CLAUDE.md, Cursor rules, MCP configs, and Claude Code hooks
+sema init
+```
+
+### Daily Commands
+```bash
+# Live workspace status (agents, leases, CPU/RAM, heavy jobs, ports, handoffs)
+sema status
+
+# Launch embedded graphical Web Dashboard strictly on http://127.0.0.1:7742
+sema ui
+
+# Launch interactive Ratatui live terminal dashboard
+sema top
+
+# Run heavy builds/tests safely through the FIFO Resource Guard semaphore
+sema run -- cargo test --workspace
+
+# Inspect or force-unlock active file leases
+sema lease list
+sema lease unlock --all
+
+# Create, view, or copy standardized cross-agent handoffs
+sema handoff create --title "Finish auth" --goal "Complete JWT refresh" --resume-prompt "Continue in src/auth.rs"
+sema handoff list
+sema handoff copy
+
+# Optional isolated Git worktrees (isolated file leases, shared Resource Guard)
+sema worktree create auth-refactor
+sema worktree list
+sema worktree merge auth-refactor --delete
+```
+
+---
+
 ## Project Documentation
 
 Read these documents in order before writing code:
